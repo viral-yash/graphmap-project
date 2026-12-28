@@ -1,5 +1,15 @@
 # Shared integration handoff
 
+## Indexed SQL graph traversal & MCP parity fix · 2026-12-28 13:25 UTC
+
+Antigravity implementation `fc2e6be` (baseline `dev` `5ca6638`, `codex` `5ca6638`, `main` `709877e`) replaces the `25,000`-edge cap in `LocalGraphRepository.traverse_dependencies` (`backend/libs/adapters/graph/repository.py`) with indexed per-node SQL BFS queries on a single SQLite connection with per-call entity caching.
+- **Verified parity:** On `Eagle-Lens` `snap_f8e5242d4d7b` (`22,530` entities, `37,025` relationships, all `parser-local-1.2`), all 5 tested MCP caller/flow queries now match `flow.py` (`trace_flow`) identically (`SDPClient.create_request`: `1/1`, `create_manage_engine_ticket`: `3/3`, others: `0/0`).
+- **Checks:** `pytest -q tests` → **18 passed, 1 warning in 17.33s**. No reindex needed.
+- **Overlap / conflicts:** None; `origin/dev` had not moved since `5ca6638`.
+- **Next recommended work:**
+  - **Codex:** Class-level caller aggregation, constructor/instantiation (`NEW`/`INSTANTIATES`) edges, inherited method resolution, DI/factory patterns.
+  - **Antigravity:** SQL candidate pre-filter inside `resolve_entities()` (drops 5-query runtime from ~76s to <1s), fallback retrieval when graph evidence is empty, business workflow reconstruction.
+
 ## Graph totals and Python call paths · 2026-12-28 13:07 UTC
 
 Codex 14df125, integrated at fa2be54 with dev 6b87745 against main 709877e.

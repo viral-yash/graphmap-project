@@ -1,5 +1,16 @@
 # Shared dev changes since main
 
+## Indexed SQL graph traversal & MCP parity fix · 2026-12-28 13:25 UTC
+
+Implementation `fc2e6be` on `antigravity` (baseline `dev` `5ca6638`, `main` `709877e`) replaces the `all_edges = self.list_relationships(..., limit=25000)` full-graph cap in `backend/libs/adapters/graph/repository.py` (`LocalGraphRepository.traverse_dependencies`) with **indexed per-node SQL BFS queries** using the existing `idx_gr_src` / `idx_gr_tgt` indexes on a single reused SQLite connection with an in-call entity cache.
+- **Root cause fixed:** After rescanning all 9 `Eagle-Lens` repos on `parser-local-1.2` (`snap_f8e5242d4d7b`: **22,530 entities, 37,025 relationships** including **9,568** inferred `CALLS` edges), the `25,000`-edge cap silently dropped **12,025 relationships (32.5%)** from traversal, causing MCP `find_callers` and `trace_execution_flow` to return `0` for relationships that existed in SQLite.
+- **MCP vs. direct graph API parity (verified on `snap_f8e5242d4d7b`):**
+  - `SDPClient.create_request` callers: direct `1` / MCP before `0` → **MCP after `1`** (`TestSDPClientFallback.test_create_request_fails_on_validation_error`).
+  - `create_manage_engine_ticket` outgoing calls: direct `3` / MCP before `0` → **MCP after `3`** (`_submit_ticket_to_sdp`, `_exchange_oauth_token`, `_build_ticket_payload`).
+  - `_submit_ticket_to_sdp`, `SDPClient.ensure_requester`, `SDPClient.update_request_status`: direct `0` / MCP after `0` (exact match).
+- **Verification:** `pytest -q tests` → **18 passed, 1 warning in 17.33s**. No reindex or DB schema change required.
+- **Performance note / remaining work:** Total runtime across the 5-query verification script was `76.08s`, dominated by `resolve_entities()` loading all `22,530` entities into Python per call (not traversal). Adding a SQL `LIKE` pre-filter to `resolve_entities()` is the next high-value latency optimization. Uncommitted `frontend/vite.config.ts` tunnel preview edit was left untouched.
+
 ## Graph totals and Python call paths · 2026-12-28 13:07 UTC
 
 Codex 14df125, integrated at fa2be54 with dev 6b87745 against main 709877e.
