@@ -682,12 +682,29 @@ def test_incremental_relink_coverage_and_retention(tmp_path):
             db.execute("""INSERT INTO impact_analyses
                 VALUES ('pin',?,?,?,'check',NULL,'{}','test','now')""", (tenant, project, pinned))
             db.commit()
+            from app.services.stores import vector_repo
+            if vector_repo._fts_enabled:
+                for sid in (pinned, old, active):
+                    vector_repo.ensure_fts_indexed(tenant, project, sid)
+                db.execute("""INSERT INTO vector_chunks_fts(chunk_id,tenant_id,project_id,graph_version_id,text)
+                              VALUES ('foreign','foreign',?,?, 'foreign')""", (project, old))
+                db.commit()
             assert prune(db, tenant, project)["candidates"] == []
             preview = prune(db, tenant, project, 0)
             assert preview["candidates"] == [old]
             assert all(preview["rows"].values())
+            if vector_repo._fts_enabled:
+                assert preview["rows"]["vector_chunks_fts"] == preview["rows"]["vector_chunks"]
             assert prune(db, tenant, project, 0, True)["rows"] == preview["rows"]
             assert prune(db, tenant, project, 0)["candidates"] == []
+            if vector_repo._fts_enabled:
+                assert not db.execute("""SELECT 1 FROM vector_chunks_fts WHERE tenant_id=?
+                                         AND graph_version_id=?""", (tenant, old)).fetchone()
+                assert db.execute("""SELECT 1 FROM vector_chunks_fts WHERE tenant_id='foreign'
+                                     AND graph_version_id=?""", (old,)).fetchone()
+                for sid in (pinned, active):
+                    assert db.execute("""SELECT 1 FROM vector_chunks_fts WHERE graph_version_id=?
+                                         AND vector_chunks_fts MATCH 'send'""", (sid,)).fetchone()
             assert db.execute("SELECT COUNT(*) FROM graph_snapshots WHERE id IN (?,?)",
                               (active, pinned)).fetchone()[0] == 2
         provider.write_text("def send(): return True\n")
@@ -722,3 +739,31 @@ def test_browser_call_to_backend_and_removal(tmp_path):
         route.unlink()
         scan(api)
         assert not client.get(f"{base}/entities/{ids['submit']}/flow", headers=headers).json()["steps"]
+
+
+def test_typescript_method_to_parameterized_route(tmp_path):
+    import shutil
+    import pytest
+    if not shutil.which("node") or not (_ROOT / "frontend/node_modules/typescript").exists():
+        pytest.skip("Requires Node and frontend dependencies")
+    api, web = tmp_path / "api", tmp_path / "web"
+    api.mkdir()
+    web.mkdir()
+    (api / "tickets.py").write_text("@app.get('/tickets/{ticket_id}')\ndef detail(): pass\n")
+    (web / "client.ts").write_text(
+        "export class Tickets { load(id: string) { return fetch(`/tickets/${id}?mode=full`) } }\n")
+    (web / "page.ts").write_text(
+        "import {Tickets} from './client'; const client = new Tickets();\n"
+        "const refresh = () => client.load('123');\n"
+        "export function show(){ return refresh() }\n")
+    with TestClient(app) as client:
+        base, headers, scan = _scan_project(client, "Class routes")
+        scan(api)
+        scan(web)
+        graph = client.get(base + "/graph", headers=headers).json()
+        ids = {n["display_name"]: n["entity_id"] for n in graph["nodes"]}
+        flow = client.get(f"{base}/entities/{ids['show']}/flow?depth=4", headers=headers).json()
+        assert flow["steps"][-1]["names"] == ["show", "refresh", "Tickets.load", "detail"]
+        (api / "other.py").write_text("@app.get('/tickets/{id}')\ndef other(): pass\n")
+        scan(api)
+        assert not client.get(f"{base}/entities/{ids['Tickets.load']}/flow", headers=headers).json()["steps"]

@@ -2,11 +2,12 @@
 import json
 from collections import defaultdict
 import posixpath
+import re
 import subprocess
 from pathlib import Path
 
 from libs.adapters.vector.repository import is_test_path
-from libs.ontology.schema import RelationshipType, VerificationStatus
+from libs.ontology.schema import RelationshipType, VerificationStatus, make_canonical_key
 from app.parsers.code_parser import _stable_id
 
 _HELPER = Path(__file__).resolve().parents[4] / "frontend/scripts/imports.cjs"
@@ -26,6 +27,20 @@ def frontend_links(sources, files, symbols, warnings):
             files[path][0]["attributes"].pop("scan_hash", None)
         warnings.append("Frontend import analysis unavailable. Check Node and frontend TypeScript installation.")
         return
+
+    for path, name, line in result["definitions"]:
+        if (path, name) in symbols:
+            continue
+        file, evidence = files[path]
+        key = make_canonical_key(file["tenant_id"], "github", "function",
+                                 f"{file['source_resource_id']}:{path}:{name}")
+        symbol = {**file, "canonical_key": key, "entity_id": _stable_id("ent", key),
+                  "entity_type": "Function", "display_name": name,
+                  "source_external_id": f"{file['source_external_id']}::{name}",
+                  "attributes": {**file["attributes"], "line_start": line}}
+        symbol["attributes"].pop("scan_hash", None)
+        symbols[path, name] = symbol
+        yield _link(file, symbol["entity_id"], evidence, "CONTAINS")
 
     seen = set()
     for path, owner, target, name in result["calls"]:
@@ -84,7 +99,9 @@ def frontend_http(db, scope):
         WHERE r.tenant_id=? AND r.project_id=? AND r.graph_version_id=?
           AND r.relationship_type='IMPLEMENTS' AND e.entity_id=r.target_entity_id
           AND e.entity_type='Endpoint'""", scope):
-        handlers[name].add(handler)
+        # Match template parameters by segment, independent of the local variable name.
+        normalized = re.sub(r"(?<=/)\{[A-Za-z_]\w*\}(?=/|$)", "{}", name)
+        handlers[normalized].add(handler)
     for source in db.execute("""
         SELECT * FROM graph_entities WHERE tenant_id=? AND project_id=? AND graph_version_id=?
         AND entity_type='Function' AND json_type(attributes_json,'$.http_routes')='array'

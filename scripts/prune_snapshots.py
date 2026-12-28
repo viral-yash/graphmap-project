@@ -29,6 +29,15 @@ def prune(db, tenant, project, keep=2, apply=False):
             ORDER BY version_no DESC, id DESC LIMIT -1 OFFSET ?
         """, (*scope, keep))]
         counts = {}
+        # FTS5 scope columns are unindexed. Scan once for all candidate versions.
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vector_chunks_fts'").fetchone():
+            where = """FROM vector_chunks_fts WHERE tenant_id=? AND project_id=?
+                       AND graph_version_id IN (SELECT value FROM json_each(?))"""
+            params = (*scope, json.dumps(ids))
+            counts["vector_chunks_fts"] = (db.execute("SELECT COUNT(*) " + where, params).fetchone()[0]
+                                           if ids else 0)
+            if apply and counts["vector_chunks_fts"]:
+                db.execute("DELETE " + where, params)
         for table in ("vector_chunks", "graph_relationships", "graph_entities", "graph_snapshots"):
             key = "id" if table == "graph_snapshots" else "graph_version_id"
             where = f"FROM {table} WHERE tenant_id=? AND project_id=? AND {key}=?"
@@ -53,10 +62,13 @@ def main():
     uri = args.db.resolve(strict=True).as_uri() + ("?mode=rw" if args.apply else "?mode=ro")
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.execute("PRAGMA foreign_keys=ON")
+        before = args.db.stat().st_size
         report = prune(db, args.tenant, args.project, args.keep, args.apply)
         print(json.dumps(report, indent=2), flush=True)
         if args.vacuum:
             db.execute("VACUUM")
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            print(json.dumps({"database_bytes_before": before, "database_bytes_after": args.db.stat().st_size}))
 
 
 if __name__ == "__main__":

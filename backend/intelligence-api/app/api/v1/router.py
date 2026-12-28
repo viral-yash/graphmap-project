@@ -586,6 +586,7 @@ def scan_local_repository(
 
     for edge in frontend_links(frontend_sources, files, symbols, warnings):
         add_edge(edge)
+    entities.update((symbol["entity_id"], symbol) for symbol in symbols.values())
     for ent in entities.values():
         key = f"{ent['tenant_id']}::{ent['project_id']}::{ent['graph_version_id']}::{ent['entity_id']}"
         batch_entities.append((

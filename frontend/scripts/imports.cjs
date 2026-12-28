@@ -14,9 +14,12 @@ const host = {
 };
 const program = ts.createProgram(Object.keys(sources), options, host);
 const checker = program.getTypeChecker();
-const refs = [], calls = [], http = [];
+const refs = [], calls = [], http = [], definitions = [];
 
 function definition(node) {
+  if (ts.isMethodDeclaration(node) && node.body && ts.isIdentifier(node.name) &&
+      ts.isClassDeclaration(node.parent) && node.parent.name && ts.isSourceFile(node.parent.parent))
+    return node.parent.name.text + "." + node.name.text;
   if (ts.isFunctionDeclaration(node) && node.name && ts.isSourceFile(node.parent))
     return node.name.text;
   if ((ts.isArrowFunction(node) || ts.isFunctionExpression(node)) &&
@@ -26,7 +29,19 @@ function definition(node) {
 
 function request(node) {
   const [url, init] = node.arguments;
-  if (!url || !ts.isStringLiteral(url) || !/^\/(?!\/)/.test(url.text)) return;
+  if (!url) return;
+  let path;
+  if (ts.isStringLiteralLike(url)) path = url.text;
+  else if (ts.isTemplateExpression(url)) {
+    path = url.head.text;
+    for (const span of url.templateSpans) {
+      if (/[?#]/.test(path)) break;
+      // Each expression must fill exactly one complete path segment.
+      if (!path.endsWith("/") || !/^(?:[/?#]|$)/.test(span.literal.text)) return;
+      path += "{}" + span.literal.text;
+    }
+  }
+  if (!path || !/^\/(?!\/)/.test(path)) return;
   let verb;
   if (ts.isIdentifier(node.expression) && node.expression.text === "fetch") {
     if (!init) verb = "GET";
@@ -38,13 +53,16 @@ function request(node) {
   } else if (ts.isPropertyAccessExpression(node.expression) &&
              node.expression.expression.getText() === "axios") verb = node.expression.name.text;
   if (verb && /^(get|post|put|patch|delete)$/i.test(verb))
-    return verb.toUpperCase() + " " + url.text.split(/[?#]/)[0];
+    return verb.toUpperCase() + " " + path.split(/[?#]/)[0];
 }
 
 for (const file of program.getSourceFiles()) {
   const path = file.fileName;
   function visit(node, owner) {
-    if (ts.isFunctionLike(node)) owner = definition(node);
+    if (ts.isFunctionLike(node)) {
+      owner = definition(node);
+      if (owner) definitions.push([path, owner, file.getLineAndCharacterOfPosition(node.getStart()).line + 1]);
+    }
     let spec;
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
       spec = node.moduleSpecifier;
@@ -67,4 +85,4 @@ for (const file of program.getSourceFiles()) {
   }
   visit(file);
 }
-process.stdout.write(JSON.stringify({refs, calls, http}));
+process.stdout.write(JSON.stringify({refs, calls, http, definitions}));
