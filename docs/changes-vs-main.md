@@ -1,5 +1,23 @@
 # Shared dev changes since main
 
+## MCP & retrieval intelligence (P0/P1 + P2 scaffold) · 2026-12-28 13:06 UTC
+
+Implementation `33bfd3a` on `antigravity` (baseline `dev` `432d8c9`, `main` `709877e`) upgrades MCP retrieval intelligence to `serverInfo.version: 1.2.0` (`10` read-only tools):
+- **P0 — Natural language entity resolution (`resolve_entities` in `app/services/retrieval_service.py`):** Removes NL stopwords, splits CamelCase/snake_case/kebab-case/path tokens, ignores stopwords in whole-word matching, penalizes generic single-word names (`client`, `service`, `handler`, etc.), boosts multi-token domain matches, and prefers implementation entities over test entities. Wired into `analyze_change_impact`, `get_change_context`, `find_callers`, and `trace_execution_flow`.
+- **P0 — Implementation vs. test search ranking (`backend/libs/adapters/vector/repository.py`):** Added `is_test_path()` and `query_asks_for_tests()`. `hybrid_search` now exposes `prefer_impl=True` and `include_tests=True`, demoting test files (`×0.72`) when the query does not ask for tests while keeping them retrievable. Also surfaced `is_test` on chunk items and sorted `search_enterprise_context` entities impl-first.
+- **P1 — New MCP tool `find_callers`:** Resolves target via exact ID or NL `resolve_entities`, traverses inbound `CALLS`/`DEPENDS_ON`/`REFERENCES`/`IMPLEMENTS`/`TESTS` edges, separates `direct_callers` and optional `indirect_callers`, preserves `INFERRED` status, and reports explicit coverage notes when no edges exist.
+- **P1 — New MCP tool `trace_execution_flow`:** Traces directed chains (`CALLS`, `IMPLEMENTS`, `PUBLISHES`, `CONSUMES`, `READS_FROM`, `WRITES_TO`, `DEPENDS_ON`, `REFERENCES`), filters stdlib/utility hub packages (`__future__`, `os`, `json`, `boto3`, etc.) so flows don't bridge unrelated files, and preserves `INFERRED` status.
+- **P1 — Repository architecture summaries (`app/services/summary_service.py`):** Replaced `limit=500` entity / `limit=1000` edge caps with exact SQL `GROUP BY` aggregations (`totals.entities`, `totals.relationships`, `relationship_breakdown`), per-repo `role` classification, `file_count`, `dependency_edges`, and `entrypoints`. Added compact MCP tool **`get_architecture_summary`**.
+- **P1 — Token-efficient contextual retrieval (`get_change_context`):** Added `include_callers`, `include_flow`, `prefer_impl`, and `include_tests` options within the single `max_tokens` budget.
+- **P2 — Embedding/RRF scaffold (`backend/libs/adapters/vector/embeddings.py`):** Added clean pluggable `EmbeddingProvider` ABC and `reciprocal_rank_fusion()` helper without faking dense embeddings in local mode (no `sentence-transformers` / `qdrant-client` installed yet).
+- **Verification:** `pytest -q tests` → **16 passed, 1 warning in 9.33s** (new unit tests for impl-vs-test ranking & RRF; integration tests for 10 MCP tools, `find_callers`, `trace_execution_flow`, `get_architecture_summary`, NL impact resolution, and `get_change_context` flags). `npm.cmd run build` → **succeeded** (1,574 modules, 5.77s).
+- **Real `Eagle-Lens` benchmark (`proj_3c1fa5e98ef3`):**
+  - NL resolve `"where do we update the sdp client timeout?"`: **before** `['update' (noise), 'client', 'client']` → **after** `['SDPClient' (0.8365), 'sdp_client' (0.8365), 'TenantSDPClient' (0.7752), 'common_utils.sdp_client' (0.7385), 'sdp_client.py' (0.6965)]`.
+  - Top search file for `'sdp_client'`: `layers/python/python/common_utils/sdp_client.py` ranked **#1**.
+  - `get_architecture_summary`: **exact `21,532` entities, `22,497` relationships** (`CONTAINS: 17,366`, `DEPENDS_ON: 5,076`, `IMPLEMENTS: 55`), `9` repos with roles in **`2,219 bytes (~554 tokens)`**.
+  - `trace_execution_flow('sdp_client.py')`: cleanly dropped fake `__future__` hub chains.
+- **Limitations:** `Eagle-Lens` has not been rescanned with Codex's `python_calls.py` yet, so `find_callers` and `trace_execution_flow` show `0` `CALLS` edges on that older snapshot. Dense semantic embeddings (P2) require configuring an external embedding model and Qdrant. Uncommitted `frontend/vite.config.ts` tunnel preview edit was intentionally left untouched.
+
 ## Cloudflare Quick Tunnel local sharing · 2026-12-28 12:46 UTC
 
 Implementation `6e19dac` on `antigravity` (baseline `dev` `04990bc`, `main` `709877e`) adds zero-cost HTTPS sharing support for the local ECIP stack:
