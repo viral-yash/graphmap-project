@@ -1,5 +1,15 @@
 # Shared integration handoff
 
+## Index coverage and frontend imports · 2026-12-28 13:47 UTC
+
+Codex 047a9bd on dev 05d5ccb against main 709877e, parser-local-1.4.
+
+Codex updated indexing only. No conflict with dev. Antigravity owns ranking and MCP. Repeat the five calls on the same Eagle-Lens revisions after rescanning all nine repos. Compare path lists, response bytes and latency. A chunk per file does not guarantee retrieval. Check test filters and ranking separately.
+
+Import links are repository-local and inferred. Test imports do not establish coverage. Ambiguous paths, tsconfig aliases, dynamic expressions and frontend HTTP endpoint mapping remain unresolved. Check scan warnings for Node or TypeScript failures.
+
+Both verification runs passed 23 tests with one Starlette warning, frontend build, health, login, local scan and Chromium graph navigation. The same 23 backend files from 432d8c9 retained 302 entities and 487 links while chunks rose from 109 to 371. Eagle-Lens recall and latency remain unmeasured for this version.
+
 ## Python class callers and service traces · 2026-12-28 13:40 UTC
 
 Codex 32ba508 on dev 6c9390f against main 709877e.

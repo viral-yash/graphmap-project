@@ -605,3 +605,45 @@ def test_class_flow_separates_modules_and_counts_singletons(tmp_path):
             ("INSTANTIATES", ("alpha.py", "Adapter")),
             ("CALLS", ("alpha", "Adapter.run")),
         }
+
+
+def test_search_module_assignments_late_body_and_syntax_errors(tmp_path):
+    (tmp_path / "settings.py").write_text("SDP_CLIENT = 42\n")
+    (tmp_path / "broken.py").write_text("def invalid(\nwebhook_remediation_sdp")
+    (tmp_path / "ticket.py").write_text("def run():\n" + "    pass\n" * 87 + "    submit_remediation_ticket()\n")
+    with TestClient(app) as client:
+        base, headers, scan = _scan_project(client, "File coverage")
+        scan(tmp_path)
+        for term, path in [("sdp_client", "settings.py"), ("webhook_remediation_sdp", "broken.py"),
+                           ("submit_remediation_ticket", "ticket.py")]:
+            result = client.post(base + "/search", headers=headers, json={"query": term}).json()
+            assert any(c["file_path"] == path and term in c["excerpt"].lower()
+                       for c in result["chunks"]), result
+
+
+def test_frontend_relative_imports_and_rescan(tmp_path):
+    import shutil
+    import pytest
+    if not shutil.which("node") or not (_ROOT / "frontend/node_modules/typescript").exists():
+        pytest.skip("Requires Node and frontend dependencies")
+    (tmp_path / "Overlay").mkdir()
+    (tmp_path / "Overlay/index.ts").write_text("export {ticket} from '../ticket';")
+    (tmp_path / "ticket.tsx").write_text("import config from './settings.json';")
+    (tmp_path / "settings.json").write_text("{}")
+    test = tmp_path / "History.test.tsx"
+    test.write_text("import {ticket} from './Overlay'; // import './ticket'\n")
+    with TestClient(app) as client:
+        base, headers, scan = _scan_project(client, "Frontend links")
+
+        def links():
+            scan(tmp_path)
+            graph = client.get(base + "/graph", headers=headers).json()
+            names = {n["entity_id"]: n["display_name"] for n in graph["nodes"]}
+            return {(names[e["source_entity_id"]], names[e["target_entity_id"]], e["relationship_type"])
+                    for e in graph["edges"] if e["relationship_type"] != "CONTAINS"}
+
+        expected = {("Overlay/index.ts", "ticket.tsx", "DEPENDS_ON"),
+                    ("ticket.tsx", "settings.json", "DEPENDS_ON")}
+        assert links() == expected | {("History.test.tsx", "Overlay/index.ts", "TESTS")}
+        test.write_text("")
+        assert links() == expected

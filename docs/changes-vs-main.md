@@ -1,5 +1,15 @@
 # Shared dev changes since main
 
+## Index coverage and frontend imports · 2026-12-28 13:47 UTC
+
+Codex 047a9bd on dev 05d5ccb against main 709877e, parser-local-1.4.
+
+Python retains symbol excerpts and now indexes overlapping file sections including imports, module constants, late function bodies and syntax-error files. Other file sections overlap by 80 characters. Scan summaries include files_with_chunks. Full source indexing increases storage and may surface sensitive constants. Scan only approved source trees.
+
+The TypeScript compiler parses relative JS/TS imports, re-exports and literal require/import calls. File links include inferred TESTS for test imports and DEPENDS_ON for other imports including explicit JSON and YAML paths. Restart the API and rescan existing repositories with the same names. Install frontend dependencies and make Node available to the API. If unavailable a scan warning reports missing frontend analysis.
+
+Both verification runs passed 23 tests with one Starlette warning, frontend build, health, login, local scan and Chromium graph navigation. The same 23 backend files from 432d8c9 retained 302 entities and 487 links while chunks rose from 109 to 371. Eagle-Lens recall and latency remain unmeasured for this version.
+
 ## Python class callers and service traces · 2026-12-28 13:40 UTC
 
 Codex 32ba508 on dev 6c9390f against main 709877e.

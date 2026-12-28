@@ -22,6 +22,7 @@ from app.core.security import (
     verify_password,
 )
 from app.db.database import connect_db
+from app.parsers.frontend_links import frontend_links
 from app.parsers.python_calls import PythonCalls
 from app.parsers.code_parser import (
     SUPPORTED_EXTENSIONS,
@@ -508,6 +509,9 @@ def scan_local_repository(
 
     package = target.name if (target / "__init__.py").is_file() and target.name.isidentifier() else None
     calls = PythonCalls(package)
+    files = {}
+    frontend_sources = {}
+    searchable_files = 0
     for fpath in target.rglob("*"):
         if fpath.is_dir():
             continue
@@ -539,6 +543,10 @@ def scan_local_repository(
                 repo_id=repo_id, repo_name=req.full_name, rel_path=rel, content=content, language=lang, commit_sha=commit_sha,
             )
 
+        files[rel] = (res["entities"][0], res["evidence"][0]["evidence_id"])
+        if lang in ("typescript", "javascript"):
+            frontend_sources[rel] = content
+        searchable_files += bool(res["chunks"])
         if res.get("warning"):
             warnings.append(res["warning"])
         for ent in res["entities"]:
@@ -569,6 +577,8 @@ def scan_local_repository(
             ))
 
 
+    for edge in frontend_links(frontend_sources, files, warnings):
+        add_edge(edge)
     new_entities = len(batch_entities)
     new_chunks = len(batch_chunks)
 
@@ -655,6 +665,7 @@ def scan_local_repository(
         )
         summary = {
             "files_scanned": files_scanned,
+            "files_with_chunks": searchable_files,
             "unsupported_files": unsupported_files,
             "new_entities": new_entities,
             "new_relationships": new_edges,

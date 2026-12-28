@@ -42,6 +42,32 @@ def _stable_id(prefix: str, key: str) -> str:
     return f"{prefix}_{_sha256(key)[:16]}"
 
 
+def _file_sections(file, evidence_id, content):
+    """Keep identifiers spanning window boundaries searchable in linear time."""
+    line = 1
+    path = file["display_name"]
+    for offset in range(0, max(len(content), 1), 720):
+        part = content[offset:offset + 800]
+        yield {
+            "chunk_id": _stable_id("chk", f"{file['graph_version_id']}:{file['canonical_key']}:{offset}"),
+            **{key: file[key] for key in ("tenant_id", "project_id", "graph_version_id",
+                                         "source_resource_id", "source_version")},
+            "source_type": "github",
+            "file_path": path,
+            "symbol_fqn": path,
+            "language": file["attributes"]["language"],
+            "chunk_type": "file_section",
+            "line_start": line,
+            "line_end": line + part.removesuffix("\n").count("\n"),
+            "evidence_id": evidence_id,
+            "text": part or path,
+            "metadata": {"repository": file["attributes"]["repository"]},
+        }
+        if offset + 800 >= len(content):
+            break
+        line += part[:720].count("\n")
+
+
 def parse_python_file(
     *,
     tenant_id: str,
@@ -96,6 +122,7 @@ def parse_python_file(
         "observed_at": now,
     })
 
+    chunks.extend(_file_sections(entities[0], file_ev_id, content))
     lines = content.splitlines()
     try:
         tree = ast.parse(content)
@@ -388,30 +415,7 @@ def parse_generic_code_or_text(
                 "confidence": 0.92,
             })
 
-    # Chunk text into bounded 800-char blocks
-    step = 800
-    for idx in range(0, max(len(content), 1), step):
-        part = content[idx:idx + step]
-        if not part.strip():
-            continue
-        chunks.append({
-            "chunk_id": _stable_id("chk", f"{graph_version_id}:{file_key}:{idx}"),
-            "tenant_id": tenant_id,
-            "project_id": project_id,
-            "graph_version_id": graph_version_id,
-            "source_type": "github",
-            "source_resource_id": repo_id,
-            "file_path": rel_path,
-            "symbol_fqn": rel_path,
-            "language": language,
-            "chunk_type": "file_section",
-            "line_start": content.count("\n", 0, idx) + 1,
-            "line_end": content.count("\n", 0, idx + len(part)) + 1,
-            "source_version": commit_sha,
-            "evidence_id": ev_id,
-            "text": part,
-            "metadata": {"repository": repo_name},
-        })
+    chunks.extend(_file_sections(entities[0], ev_id, content))
 
     return {"entities": entities, "relationships": relationships, "chunks": chunks, "evidence": evidence}
 
