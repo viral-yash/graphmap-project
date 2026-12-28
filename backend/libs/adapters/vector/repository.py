@@ -300,7 +300,8 @@ class LocalVectorRepository(VectorRepository):
             fts_match = self._build_fts_match(filter_terms)
             if fts_match:
                 fts_sql = """
-                    SELECT vc.* FROM vector_chunks_fts f
+                    SELECT vc.*, bm25(vector_chunks_fts, 0.0, 0.0, 0.0, 0.0, 5.0, 4.0, 1.0) AS fts_rank
+                    FROM vector_chunks_fts f
                     JOIN vector_chunks vc ON vc.chunk_id = f.chunk_id
                     WHERE f.tenant_id=? AND f.project_id=? AND f.graph_version_id=?
                       AND vector_chunks_fts MATCH ?
@@ -310,7 +311,7 @@ class LocalVectorRepository(VectorRepository):
                     placeholders = ",".join("?" for _ in source_types)
                     fts_sql += f" AND vc.source_type IN ({placeholders})"
                     fts_params.extend(source_types)
-                fts_sql += " LIMIT 2500"
+                fts_sql += " ORDER BY fts_rank ASC LIMIT 3500"
                 try:
                     with self._connect() as conn:
                         rows = conn.execute(fts_sql, fts_params).fetchall()
