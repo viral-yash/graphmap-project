@@ -29,5 +29,8 @@ VECTOR_STORE_BACKEND = os.getenv("ECIP_VECTOR_BACKEND", "local")
 OBJECT_STORE_BACKEND = os.getenv("ECIP_OBJECT_BACKEND", "local")
 AUTO_SEED_DEMO = os.getenv("ECIP_AUTO_SEED_DEMO", "true").lower() == "true"
 
+# Optional Java Control Plane URL (when set, Control Plane is authoritative for auth/tenants/projects)
+CONTROL_PLANE_URL = os.getenv("ECIP_CONTROL_PLANE_URL", "").rstrip("/")
+
 API_VERSION = "1.0.0"
 PARSER_BUNDLE_VERSION = "parser-local-1.1"

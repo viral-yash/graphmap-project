@@ -7,7 +7,7 @@ Write-Host "Starting ECIP Java Control Plane (Spring Boot) on http://localhost:8
 Start-Process powershell -ArgumentList "-NoExit", "-Command", "`$env:JAVA_HOME='$JavaHome'; `$env:PATH='$JavaHome\bin;' + `$env:PATH; Set-Location '$Root\backend\control-plane'; & '$MvnCmd' spring-boot:run"
 
 Write-Host "Starting ECIP Python Intelligence API & MCP (FastAPI) on http://localhost:8000 ..." -ForegroundColor Cyan
-Start-Process powershell -ArgumentList "-NoExit", "-Command", "Set-Location '$Root\backend\intelligence-api'; .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000"
+Start-Process powershell -ArgumentList "-NoExit", "-Command", "`$env:ECIP_CONTROL_PLANE_URL='http://localhost:8080'; Set-Location '$Root\backend\intelligence-api'; .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000"
 
 Write-Host "Starting ECIP Frontend (React + Vite) on http://localhost:5173 ..." -ForegroundColor Cyan
 Start-Process powershell -ArgumentList "-NoExit", "-Command", "Set-Location '$Root\frontend'; npm.cmd run dev"

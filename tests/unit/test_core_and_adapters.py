@@ -51,6 +51,24 @@ def test_access_token_roundtrip_tamper_and_expiry():
     assert claims["sub"] == "u1"
     assert claims["tenant_id"] == "t1"
 
+    # Java Control Plane pipe-delimited token compatibility (userId|tenantId|role|iat|exp)
+    import base64
+    import hashlib
+    import hmac as _hmac
+    from app.core.config import TOKEN_SECRET
+
+    now = int(time.time())
+    pipe_payload = f"usr_cp1|org_cp1|Owner|{now}|{now + 60}"
+    body_cp = base64.urlsafe_b64encode(pipe_payload.encode("utf-8")).rstrip(b"=").decode("ascii")
+    sig_cp = base64.urlsafe_b64encode(
+        _hmac.new(TOKEN_SECRET.encode("utf-8"), body_cp.encode("ascii"), hashlib.sha256).digest()
+    ).rstrip(b"=").decode("ascii")
+    cp_claims = decode_access_token(f"{body_cp}.{sig_cp}")
+    assert cp_claims is not None
+    assert cp_claims["sub"] == "usr_cp1"
+    assert cp_claims["tenant_id"] == "org_cp1"
+    assert cp_claims["role"] == "Owner"
+
     # Tampered signature rejected
     body, sig = tok.split(".")
     assert decode_access_token(f"{body}.bad_{sig}") is None

@@ -58,7 +58,21 @@ def decode_access_token(token: str) -> Optional[dict[str, Any]]:
         ).digest()
         if not hmac.compare_digest(_b64url_encode(expected_sig), sig_b64):
             return None
-        claims = json.loads(_b64url_decode(body).decode("utf-8"))
+        raw_payload = _b64url_decode(body).decode("utf-8")
+        # Support both Python JSON payload and Java Control Plane pipe-delimited payload
+        if raw_payload.startswith("{"):
+            claims = json.loads(raw_payload)
+        else:
+            fields = raw_payload.split("|")
+            if len(fields) != 5:
+                return None
+            claims = {
+                "sub": fields[0],
+                "tenant_id": fields[1],
+                "role": fields[2],
+                "iat": int(fields[3]),
+                "exp": int(fields[4]),
+            }
         if int(claims.get("exp", 0)) < int(time.time()):
             return None
         return claims
