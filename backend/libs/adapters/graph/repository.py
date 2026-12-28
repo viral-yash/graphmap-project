@@ -341,74 +341,118 @@ class LocalGraphRepository(GraphRepository):
         max_nodes = min(max(max_nodes, 1), 200)
         max_edges = min(max(max_edges, 1), 400)
 
-        allowed_types = (
+        allowed_types = sorted(
             {rt for rt in relationship_types if rt in DEPENDENCY_TRAVERSAL_ALLOWLIST}
             if relationship_types
             else set(DEPENDENCY_TRAVERSAL_ALLOWLIST)
         )
+        if not allowed_types:
+            root = self.get_entity(tenant_id, project_id, graph_version_id, entity_id)
+            return {"root": root, "nodes": [root] if root else [], "edges": [], "paths": [], "truncated": False}
 
-        root = self.get_entity(tenant_id, project_id, graph_version_id, entity_id)
-        if not root:
-            return {"root": None, "nodes": [], "edges": [], "paths": [], "truncated": False}
-
-        all_edges = self.list_relationships(tenant_id, project_id, graph_version_id, limit=25000)
-        out_adj: dict[str, list[dict[str, Any]]] = {}
-        in_adj: dict[str, list[dict[str, Any]]] = {}
-        for e in all_edges:
-            if e["relationship_type"] not in allowed_types:
-                continue
-            out_adj.setdefault(e["source_entity_id"], []).append(e)
-            in_adj.setdefault(e["target_entity_id"], []).append(e)
-
-        visited_nodes: dict[str, dict[str, Any]] = {entity_id: root}
+        rel_placeholders = ",".join("?" for _ in allowed_types)
+        visited_nodes: dict[str, dict[str, Any]] = {}
         visited_edges: dict[str, dict[str, Any]] = {}
         paths: list[dict[str, Any]] = []
         truncated = False
 
-        queue: deque[tuple[str, int, list[str], list[str]]] = deque(
-            [(entity_id, 0, [entity_id], [])]
-        )
+        with self._connect() as conn:
+            root_row = conn.execute(
+                """
+                SELECT * FROM graph_entities
+                WHERE tenant_id=? AND project_id=? AND graph_version_id=? AND entity_id=?
+                """,
+                (tenant_id, project_id, graph_version_id, entity_id),
+            ).fetchone()
+            if not root_row:
+                return {"root": None, "nodes": [], "edges": [], "paths": [], "truncated": False}
 
-        while queue:
-            curr_id, depth, node_path, edge_path = queue.popleft()
-            if depth >= max_depth:
-                continue
+            root = self._row_to_entity(root_row)
+            visited_nodes[entity_id] = root
+            entity_cache: dict[str, Optional[dict[str, Any]]] = {entity_id: root}
 
-            candidates: list[tuple[str, dict[str, Any]]] = []
-            if direction in ("outbound", "both"):
-                for e in out_adj.get(curr_id, []):
-                    candidates.append((e["target_entity_id"], e))
-            if direction in ("inbound", "both"):
-                for e in in_adj.get(curr_id, []):
-                    candidates.append((e["source_entity_id"], e))
+            def _fetch_neighbors(curr_id: str) -> list[tuple[str, dict[str, Any]]]:
+                found: list[tuple[str, dict[str, Any]]] = []
+                if direction in ("outbound", "both"):
+                    rows = conn.execute(
+                        f"""
+                        SELECT * FROM graph_relationships
+                        WHERE tenant_id=? AND project_id=? AND graph_version_id=?
+                          AND source_entity_id=? AND relationship_type IN ({rel_placeholders})
+                        ORDER BY relationship_id
+                        LIMIT ?
+                        """,
+                        [tenant_id, project_id, graph_version_id, curr_id, *allowed_types, max_edges + 1],
+                    ).fetchall()
+                    for r in rows:
+                        edge = self._row_to_edge(r)
+                        found.append((edge["target_entity_id"], edge))
+                if direction in ("inbound", "both"):
+                    rows = conn.execute(
+                        f"""
+                        SELECT * FROM graph_relationships
+                        WHERE tenant_id=? AND project_id=? AND graph_version_id=?
+                          AND target_entity_id=? AND relationship_type IN ({rel_placeholders})
+                        ORDER BY relationship_id
+                        LIMIT ?
+                        """,
+                        [tenant_id, project_id, graph_version_id, curr_id, *allowed_types, max_edges + 1],
+                    ).fetchall()
+                    for r in rows:
+                        edge = self._row_to_edge(r)
+                        found.append((edge["source_entity_id"], edge))
+                return found
 
-            for neighbor_id, edge in candidates:
-                if len(visited_edges) >= max_edges or len(visited_nodes) >= max_nodes:
-                    truncated = True
-                    break
+            def _get_cached_entity(eid: str) -> Optional[dict[str, Any]]:
+                if eid in entity_cache:
+                    return entity_cache[eid]
+                erow = conn.execute(
+                    """
+                    SELECT * FROM graph_entities
+                    WHERE tenant_id=? AND project_id=? AND graph_version_id=? AND entity_id=?
+                    """,
+                    (tenant_id, project_id, graph_version_id, eid),
+                ).fetchone()
+                ent = self._row_to_entity(erow) if erow else None
+                entity_cache[eid] = ent
+                return ent
 
-                if neighbor_id not in visited_nodes:
-                    neighbor = self.get_entity(tenant_id, project_id, graph_version_id, neighbor_id)
-                    if not neighbor:
-                        continue
-                    visited_nodes[neighbor_id] = neighbor
+            queue: deque[tuple[str, int, list[str], list[str]]] = deque(
+                [(entity_id, 0, [entity_id], [])]
+            )
 
-                visited_edges[edge["relationship_id"]] = edge
-                if neighbor_id not in node_path:
-                    new_node_path = node_path + [neighbor_id]
-                    new_edge_path = edge_path + [edge["relationship_id"]]
-                    paths.append(
-                        {
-                            "depth": depth + 1,
-                            "target_entity_id": neighbor_id,
-                            "path_entity_ids": new_node_path,
-                            "path_relationship_ids": new_edge_path,
-                            "relationship_type": edge["relationship_type"],
-                            "verification_status": edge["verification_status"],
-                            "evidence_ids": edge["evidence_ids"],
-                        }
-                    )
-                    queue.append((neighbor_id, depth + 1, new_node_path, new_edge_path))
+            while queue:
+                curr_id, depth, node_path, edge_path = queue.popleft()
+                if depth >= max_depth:
+                    continue
+
+                for neighbor_id, edge in _fetch_neighbors(curr_id):
+                    if len(visited_edges) >= max_edges or len(visited_nodes) >= max_nodes:
+                        truncated = True
+                        break
+
+                    if neighbor_id not in visited_nodes:
+                        neighbor = _get_cached_entity(neighbor_id)
+                        if not neighbor:
+                            continue
+                        visited_nodes[neighbor_id] = neighbor
+
+                    visited_edges[edge["relationship_id"]] = edge
+                    if neighbor_id not in node_path:
+                        new_node_path = node_path + [neighbor_id]
+                        new_edge_path = edge_path + [edge["relationship_id"]]
+                        paths.append(
+                            {
+                                "depth": depth + 1,
+                                "target_entity_id": neighbor_id,
+                                "path_entity_ids": new_node_path,
+                                "path_relationship_ids": new_edge_path,
+                                "relationship_type": edge["relationship_type"],
+                                "verification_status": edge["verification_status"],
+                                "evidence_ids": edge["evidence_ids"],
+                            }
+                        )
+                        queue.append((neighbor_id, depth + 1, new_node_path, new_edge_path))
 
         return {
             "root": root,
