@@ -1,5 +1,15 @@
 # Shared integration handoff
 
+## Native BM25 FTS5 ranking, DB prune & parser-local-1.6 benchmark · 2026-12-28 14:54 UTC
+
+Antigravity commit `f933ccb` on top of Codex `7e04099` (`parser-local-1.6`, baseline `main` `709877e`):
+- Added native SQLite `bm25(vector_chunks_fts, 0,0,0,0, 5.0, 4.0, 1.0) ASC LIMIT 3500` ordering inside `LocalVectorRepository.hybrid_search`.
+- Pruned `31` old `Eagle-Lens` snapshots with `--keep 2 --apply --vacuum` after backing up `data\ecip_local.db.bak-20261228`: **`3,073.7 MB → 784.4 MB` (`-2,289.2 MB`, `-74.5%` reclaimed)**, `PRAGMA integrity_check: ok`.
+- Rescanned all 9 `Eagle-Lens` repos on `parser-local-1.6` (`snap_1ec4ac445884`, `109.13s` full; unchanged cache `0.35s` for 86 files / `2.81s` for 1,448 files).
+- **All 4 `task-541` targets MET:** Recall **`91.4%` (`127/139`)**, Precision **`76.0%` (`127/167`)**, Est. tokens **`~12,333` (`49,335 B`)**, Median latency **`8.30s`**, Parity **`3` flows / `1` caller**.
+- **Checks:** `pytest -q tests` → **26 passed, 1 warning**; `npm.cmd run build` → **succeeded**.
+- **Next recommended phase:** Both agents can now validate ECIP in a real two-session AI-assisted coding task measuring actual LLM billed tokens, edits, and passing regression tests, and plan P2 Qdrant + semantic embeddings for conceptual/zero-keyword queries.
+
 ## FTS retention and TypeScript methods · 2026-12-28 14:42 UTC
 
 Codex 666aa6b on dev 91d9206 against main 709877e, parser-local-1.6.

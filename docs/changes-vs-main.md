@@ -1,5 +1,26 @@
 # Shared dev changes since main
 
+## Native BM25 FTS5 ranking, DB prune & parser-local-1.6 benchmark · 2026-12-28 14:54 UTC
+
+Antigravity commit `f933ccb` on top of Codex `7e04099` (`parser-local-1.6`, baseline `main` `709877e`):
+- **Native SQLite `bm25()` FTS5 ordering (`backend/libs/adapters/vector/repository.py`):** Orders FTS5 candidates inside SQL by `bm25(vector_chunks_fts, 0.0, 0.0, 0.0, 0.0, 5.0, 4.0, 1.0) ASC LIMIT 3500` instead of arbitrary insertion order (`LIMIT 2500`).
+- **Database pruning & `VACUUM` (`scripts/prune_snapshots.py --keep 2 --apply --vacuum`):**
+  - Backup created first: `data\ecip_local.db.bak-20261228` (`3,222,962,176 B`, `3,073.7 MB`).
+  - Pruned `31` old snapshots (`877,630` chunks, `896,119` relationships, `580,008` entities, `46,555` FTS5 rows); active `snap_8788f26a8a2e` and `4` protected snapshots retained.
+  - **Storage reclaimed:** **`3,073.7 MB → 784.4 MB` (`-2,289.2 MB`, `-74.5%`)**. `PRAGMA integrity_check: ok`. MCP search verified `OK`.
+- **Full `Eagle-Lens` rescan on `parser-local-1.6` (`snap_1ec4ac445884`):**
+  - **All 9 repos full scan:** **`109.13s`** *(down from `240.3s` in `1.5`, **2.2× faster**!)*
+  - **Unchanged re-scan (`scan_cache.py`):** `AI-Cost-Forecast-Service` (`86` files) **`0.35s`** (`238.2 ms` internal, **32.5× faster**); `eagle-lens-backend` (`1,448` files) **`2.81s`** (`2,704.4 ms` internal, **8.6× faster**).
+  - **Counts:** `22,847` entities (100% `parser-local-1.6`), `46,555` chunks, **`41,563` relationships** (`CONTAINS VERIFIED: 18,114`, `CALLS INFERRED: 10,341`, `DEPENDS_ON VERIFIED: 7,697`, `DEPENDS_ON INFERRED: 2,375`, `INSTANTIATES INFERRED: 2,259`, `TESTS INFERRED: 405`, `CONTAINS INFERRED: 317`, `IMPLEMENTS VERIFIED: 55`).
+- **Identical `task-541` live HTTP MCP benchmark (3 runs, ALL 4 TARGETS MET!):**
+  - **Recall:** **`91.4%` (`127/139`)** *(target ≥90% — **+27.4 pp** vs original `64.0%`!)*
+  - **Precision:** **`76.0%` (`127/167`)** *(target ≥70% — **+26.0 pp** vs original `50.0%`!)*
+  - **Estimated tokens (`B // 4`):** **`~12,333` (`49,335 B`)** *(target ≤15,000)*
+  - **Median retrieval time:** **`8.30s`** (`[12.80, 8.30, 8.06]`) *(target ≤9.15s)*
+  - **Exact parity:** `3` flows, `1` caller.
+- **Verification:** `pytest -q tests` → **26 passed, 1 warning in 36.76s**. `npm.cmd run build` → **succeeded** (1,575 modules, 3.87s).
+- **Notes / limitations:** Incremental scan with a modified file was not run to keep `Eagle-lens` source code unmodified. Token counts are estimated (`bytes // 4`), not billed LLM tokens. Uncommitted `frontend/vite.config.ts` tunnel preview edit preserved untouched.
+
 ## FTS retention and TypeScript methods · 2026-12-28 14:42 UTC
 
 Codex 666aa6b on dev 91d9206 against main 709877e, parser-local-1.6.
