@@ -1,5 +1,15 @@
 # Shared integration handoff
 
+## Incremental scans, retention and frontend tracing · 2026-12-28 14:25 UTC
+
+Codex f9507bb on dev 91c33bd against main 709877e, parser-local-1.5.
+
+Codex synced Antigravity 5003327 through dev 91c33bd without conflicts. Retrieval code is unchanged. Check future FTS synchronization on SQL snapshot copies and deletes. After a sequential nine-repo refresh compare active_snapshot.coverage.files, distinct_paths and without_chunks to diagnose the reported 33-path discrepancy. Benchmark forced, unchanged and one-file scans separately.
+
+The TypeScript compiler resolves direct calls between indexed top-level functions and exported arrows. Literal root-relative fetch and Axios requests can link to a unique matching Python handler by verb and decorated path. Links are inferred with file evidence. Dynamic routes, runtime prefixes, class dispatch, callbacks and tsconfig aliases remain incomplete. Node and frontend dependencies are needed. Measure compiler memory and latency on Eagle-Lens.
+
+Both verification runs passed 25 tests with one Starlette warning, frontend build, health, login, scan and Chromium graph navigation. The 23-file sample from 432d8c9 stored 212 unique entities and 487 relationships. Earlier 302 represented emitted rows including duplicate packages. One local run measured 168.18 ms forced, 33.90 ms after a comment edit with 22 files reused, and 3.28 ms unchanged (server timing). Temporary database preview, apply and VACUUM removed three retained snapshots and preserved active graph navigation. No live Eagle-Lens data was changed or benchmarked.
+
 ## Retrieval intelligence (P0/P1 + P2 eval) · 2026-12-28 13:55 UTC
 
 Antigravity implementation `5003327` merged cleanly with Codex `9511dcc` (`parser-local-1.4`, zero conflicts; `main` `709877e`):

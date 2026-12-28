@@ -33,4 +33,4 @@ AUTO_SEED_DEMO = os.getenv("ECIP_AUTO_SEED_DEMO", "true").lower() == "true"
 CONTROL_PLANE_URL = os.getenv("ECIP_CONTROL_PLANE_URL", "").rstrip("/")
 
 API_VERSION = "1.0.0"
-PARSER_BUNDLE_VERSION = "parser-local-1.4"
+PARSER_BUNDLE_VERSION = "parser-local-1.5"

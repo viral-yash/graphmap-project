@@ -647,3 +647,78 @@ def test_frontend_relative_imports_and_rescan(tmp_path):
         assert links() == expected | {("History.test.tsx", "Overlay/index.ts", "TESTS")}
         test.write_text("")
         assert links() == expected
+
+
+def test_incremental_relink_coverage_and_retention(tmp_path):
+    from app.db.database import connect_db
+    from scripts.prune_snapshots import prune
+
+    first, other = tmp_path / "first", tmp_path / "other"
+    first.mkdir()
+    other.mkdir()
+    (first / "main.py").write_text("from provider import send\ndef start(): send()\n")
+    (other / "main.py").write_text("x = 1\n")
+    provider = first / "provider.py"
+    provider.write_text("def send(): pass\n")
+    with TestClient(app) as client:
+        base, headers, scan = _scan_project(client, "Incremental")
+        pinned = scan(first)
+        assert scan(first) == pinned
+        old = scan(other)
+        assert scan(first) == old
+        provider.write_text("def other(): pass\n")
+        response = client.post(base + "/repositories/scan-local", headers=headers,
+                               json={"full_name": "local/first", "local_path": str(first)}).json()
+        assert response["summary"]["files_reused"] == 1
+        assert response["summary"]["timing_ms"]["total"] > 0
+        active = response["snapshot_id"]
+        graph = client.get(base + "/graph", headers=headers).json()
+        assert not any(e["relationship_type"] == "CALLS" for e in graph["edges"])
+        overview = client.get(base + "/overview", headers=headers).json()
+        assert overview["active_snapshot"]["coverage"] == {
+            "files": 3, "distinct_paths": 2, "without_chunks": 0, "missing_sample": []}
+        tenant, project = overview["project"]["tenant_id"], overview["project"]["id"]
+        with connect_db() as db:
+            db.execute("""INSERT INTO impact_analyses
+                VALUES ('pin',?,?,?,'check',NULL,'{}','test','now')""", (tenant, project, pinned))
+            db.commit()
+            assert prune(db, tenant, project)["candidates"] == []
+            preview = prune(db, tenant, project, 0)
+            assert preview["candidates"] == [old]
+            assert all(preview["rows"].values())
+            assert prune(db, tenant, project, 0, True)["rows"] == preview["rows"]
+            assert prune(db, tenant, project, 0)["candidates"] == []
+            assert db.execute("SELECT COUNT(*) FROM graph_snapshots WHERE id IN (?,?)",
+                              (active, pinned)).fetchone()[0] == 2
+        provider.write_text("def send(): return True\n")
+        scan(first)
+        graph = client.get(base + "/graph", headers=headers).json()
+        assert any(e["relationship_type"] == "CALLS" for e in graph["edges"])
+
+
+def test_browser_call_to_backend_and_removal(tmp_path):
+    import shutil
+    import pytest
+    if not shutil.which("node") or not (_ROOT / "frontend/node_modules/typescript").exists():
+        pytest.skip("Requires Node and frontend dependencies")
+    web, api = tmp_path / "web", tmp_path / "api"
+    web.mkdir()
+    api.mkdir()
+    (web / "client.ts").write_text(
+        "export function submit(){ return fetch('/ticket', {method:'POST'}) }\n"
+        "export function read(){ return fetch('/ticket') }\n")
+    (web / "form.tsx").write_text("import {submit as send} from './client'; export const save=()=>send()")
+    route = api / "route.py"
+    route.write_text("@app.post('/ticket')\ndef create(): pass\n")
+    with TestClient(app) as client:
+        base, headers, scan = _scan_project(client, "Browser calls")
+        scan(web)
+        scan(api)
+        graph = client.get(base + "/graph", headers=headers).json()
+        ids = {n["display_name"]: n["entity_id"] for n in graph["nodes"]}
+        flow = client.get(f"{base}/entities/{ids['save']}/flow", headers=headers).json()
+        assert flow["steps"][-1]["names"] == ["save", "submit", "create"]
+        assert not client.get(f"{base}/entities/{ids['read']}/flow", headers=headers).json()["steps"]
+        route.unlink()
+        scan(api)
+        assert not client.get(f"{base}/entities/{ids['submit']}/flow", headers=headers).json()["steps"]

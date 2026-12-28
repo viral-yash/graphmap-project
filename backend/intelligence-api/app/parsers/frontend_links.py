@@ -1,5 +1,6 @@
 """Resolve only unambiguous local imports within one repository scan."""
 import json
+from collections import defaultdict
 import posixpath
 import subprocess
 from pathlib import Path
@@ -11,7 +12,7 @@ from app.parsers.code_parser import _stable_id
 _HELPER = Path(__file__).resolve().parents[4] / "frontend/scripts/imports.cjs"
 
 
-def frontend_links(sources, files, warnings):
+def frontend_links(sources, files, symbols, warnings):
     if not sources:
         return
     try:
@@ -19,13 +20,27 @@ def frontend_links(sources, files, warnings):
             ["node", str(_HELPER)], input=json.dumps(sources), text=True,
             encoding="utf-8", capture_output=True, timeout=60, check=True,
         )
-        refs = json.loads(result.stdout)
+        result = json.loads(result.stdout)
     except (OSError, subprocess.SubprocessError, ValueError):
+        for path in sources:
+            files[path][0]["attributes"].pop("scan_hash", None)
         warnings.append("Frontend import analysis unavailable. Check Node and frontend TypeScript installation.")
         return
 
     seen = set()
-    for path, spec in refs:
+    for path, owner, target, name in result["calls"]:
+        source = symbols.get((path, owner))
+        dest = symbols.get((target, name))
+        if source and dest and (path, owner, target, name) not in seen:
+            seen.add((path, owner, target, name))
+            yield _link(source, dest["entity_id"], files[path][1], "CALLS")
+    for path, owner, route in result["http"]:
+        source = symbols.get((path, owner))
+        if source:
+            attrs = source["attributes"]
+            attrs["http_evidence"] = files[path][1]
+            attrs.setdefault("http_routes", []).append(route)
+    for path, spec in result["refs"]:
         base = posixpath.normpath(posixpath.join(posixpath.dirname(path), spec))
         candidates = {base}
         if not posixpath.splitext(base)[1]:
@@ -42,17 +57,40 @@ def frontend_links(sources, files, warnings):
         dest = files[target][0]
         kind = (RelationshipType.TESTS if is_test_path(path) and not is_test_path(target)
                 else RelationshipType.DEPENDS_ON).value
-        yield {
-            **{k: source[k] for k in ("tenant_id", "project_id", "graph_version_id",
-                                      "source_resource_id", "source_version")},
-            "relationship_id": _stable_id("rel", f"{source['entity_id']}:{kind}:{dest['entity_id']}"),
-            "source_entity_id": source["entity_id"],
-            "target_entity_id": dest["entity_id"],
-            "relationship_type": kind,
-            "verification_status": VerificationStatus.INFERRED.value,
-            "evidence_ids": [evidence],
-            "extractor_name": "typescript-import",
-            "extractor_version": source["parser_version"],
-            "observed_at": source["created_at"],
-            "confidence": 0.75 if kind == RelationshipType.TESTS.value else 0.9,
-        }
+        yield _link(source, dest["entity_id"], evidence, kind)
+
+
+def _link(source, dest_id, evidence, kind):
+    return {
+        "tenant_id": source["tenant_id"], "project_id": source["project_id"],
+        "graph_version_id": source["graph_version_id"], "source_resource_id": source["source_resource_id"],
+        "source_version": source["source_version"],
+        "relationship_id": _stable_id("rel", f"{source['entity_id']}:{kind}:{dest_id}"),
+        "source_entity_id": source["entity_id"], "target_entity_id": dest_id,
+        "relationship_type": kind, "verification_status": VerificationStatus.INFERRED.value,
+        "evidence_ids": [evidence],
+        "extractor_name": "frontend-http" if kind == "HTTP_CALLS" else "typescript-compiler",
+        "extractor_version": source["parser_version"], "observed_at": source["created_at"],
+        "confidence": 0.75 if kind in ("TESTS", "HTTP_CALLS") else 0.9,
+    }
+
+
+def frontend_http(db, scope):
+    # Re-resolve after every repository change, including backend deletions.
+    handlers = defaultdict(set)
+    for name, handler in db.execute("""
+        SELECT e.display_name,r.source_entity_id FROM graph_relationships r
+        JOIN graph_entities e USING (tenant_id,project_id,graph_version_id)
+        WHERE r.tenant_id=? AND r.project_id=? AND r.graph_version_id=?
+          AND r.relationship_type='IMPLEMENTS' AND e.entity_id=r.target_entity_id
+          AND e.entity_type='Endpoint'""", scope):
+        handlers[name].add(handler)
+    for source in db.execute("""
+        SELECT * FROM graph_entities WHERE tenant_id=? AND project_id=? AND graph_version_id=?
+        AND entity_type='Function' AND json_type(attributes_json,'$.http_routes')='array'
+    """, scope):
+        attrs = json.loads(source["attributes_json"])
+        for route in set(attrs["http_routes"]):
+            targets = handlers[route]
+            if len(targets) == 1:
+                yield _link(source, next(iter(targets)), attrs["http_evidence"], "HTTP_CALLS")
