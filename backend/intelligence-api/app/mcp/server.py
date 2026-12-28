@@ -17,11 +17,16 @@ from app.services.retrieval_service import (
     analyze_change_impact,
     compact_dependencies,
     fetch_evidence_map,
+    find_callers,
     get_change_context,
     get_file_outline,
     search_enterprise_context,
+    trace_execution_flow,
 )
-from app.services.summary_service import generate_project_dictionary
+from app.services.summary_service import (
+    generate_compact_architecture_summary,
+    generate_project_dictionary,
+)
 from app.services.stores import get_active_snapshot_id, graph_repo
 from libs.contracts.models import AccessContext
 
@@ -47,6 +52,8 @@ MCP_TOOLS = [
                 "limit": {"type": "integer", "default": 25},
                 "dedupe_by_file": {"type": "boolean", "default": True},
                 "compact": {"type": "boolean", "default": True},
+                "prefer_impl": {"type": "boolean", "default": True},
+                "include_tests": {"type": "boolean", "default": True},
                 "max_tokens": {"type": "integer"},
             },
             "required": ["project_id", "query"],
@@ -121,7 +128,11 @@ MCP_TOOLS = [
                 "path_prefix": {"type": "string"},
                 "max_files": {"type": "integer", "default": 15},
                 "include_impacts": {"type": "boolean", "default": True},
+                "include_callers": {"type": "boolean", "default": False},
+                "include_flow": {"type": "boolean", "default": False},
                 "include_snippets": {"type": "boolean", "default": False},
+                "prefer_impl": {"type": "boolean", "default": True},
+                "include_tests": {"type": "boolean", "default": True},
                 "max_tokens": {"type": "integer", "default": 2500},
             },
             "required": ["project_id", "query"],
@@ -139,6 +150,52 @@ MCP_TOOLS = [
                 "max_tokens": {"type": "integer", "default": 1500},
             },
             "required": ["project_id", "file_path"],
+        },
+    },
+    {
+        "name": "find_callers",
+        "description": "Find direct (and optionally indirect) inbound callers and dependents of a symbol or file, preserving INFERRED vs VERIFIED status.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string"},
+                "target": {"type": "string"},
+                "target_entity_id": {"type": "string"},
+                "include_indirect": {"type": "boolean", "default": False},
+                "max_depth": {"type": "integer", "default": 2},
+                "max_results": {"type": "integer", "default": 30},
+                "max_tokens": {"type": "integer", "default": 1500},
+            },
+            "required": ["project_id", "target"],
+        },
+    },
+    {
+        "name": "trace_execution_flow",
+        "description": "Trace directed execution/dependency chains from a starting symbol, endpoint, or file (prioritizing CALLS and IMPLEMENTS edges).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string"},
+                "start": {"type": "string"},
+                "start_entity_id": {"type": "string"},
+                "direction": {"type": "string", "enum": ["outbound", "inbound", "both"], "default": "outbound"},
+                "max_depth": {"type": "integer", "default": 4},
+                "max_paths": {"type": "integer", "default": 8},
+                "max_tokens": {"type": "integer", "default": 1800},
+            },
+            "required": ["project_id", "start"],
+        },
+    },
+    {
+        "name": "get_architecture_summary",
+        "description": "Return a compact repository-level architecture summary with exact entity/edge totals, repo roles, languages, dependency counts, and key entrypoints.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string"},
+                "max_repos": {"type": "integer", "default": 20},
+            },
+            "required": ["project_id"],
         },
     },
 ]
@@ -164,7 +221,7 @@ def handle_mcp_rpc(
             "id": rpc_id,
             "result": {
                 "protocolVersion": "2025-03-26",
-                "serverInfo": {"name": "ecip-mcp-local", "version": "1.1.0"},
+                "serverInfo": {"name": "ecip-mcp-local", "version": "1.2.0"},
                 "capabilities": {"tools": {}},
             },
         }
@@ -189,6 +246,8 @@ def handle_mcp_rpc(
                 limit=int(args.get("limit", 25)),
                 dedupe_by_file=bool(args.get("dedupe_by_file", True)),
                 compact=bool(args.get("compact", True)),
+                prefer_impl=bool(args.get("prefer_impl", True)),
+                include_tests=bool(args.get("include_tests", True)),
                 max_tokens=int(args["max_tokens"]) if args.get("max_tokens") is not None else None,
             )
         elif name == "get_dependencies":
@@ -242,7 +301,11 @@ def handle_mcp_rpc(
                 path_prefix=args.get("path_prefix"),
                 max_files=int(args.get("max_files", 15)),
                 include_impacts=bool(args.get("include_impacts", True)),
+                include_callers=bool(args.get("include_callers", False)),
+                include_flow=bool(args.get("include_flow", False)),
                 include_snippets=bool(args.get("include_snippets", False)),
+                prefer_impl=bool(args.get("prefer_impl", True)),
+                include_tests=bool(args.get("include_tests", True)),
                 max_tokens=int(args.get("max_tokens", 2500)),
             )
         elif name == "get_file_outline":
@@ -252,6 +315,34 @@ def handle_mcp_rpc(
                 file_path=str(args.get("file_path", "")),
                 max_symbols=int(args.get("max_symbols", 80)),
                 max_tokens=int(args.get("max_tokens", 1500)),
+            )
+        elif name == "find_callers":
+            data = find_callers(
+                tenant_id=ctx.tenant_id,
+                project_id=project_id,
+                target=str(args.get("target", "")),
+                target_entity_id=args.get("target_entity_id"),
+                include_indirect=bool(args.get("include_indirect", False)),
+                max_depth=int(args.get("max_depth", 2)),
+                max_results=int(args.get("max_results", 30)),
+                max_tokens=int(args.get("max_tokens", 1500)),
+            )
+        elif name == "trace_execution_flow":
+            data = trace_execution_flow(
+                tenant_id=ctx.tenant_id,
+                project_id=project_id,
+                start=str(args.get("start", "")),
+                start_entity_id=args.get("start_entity_id"),
+                direction=str(args.get("direction", "outbound")),
+                max_depth=int(args.get("max_depth", 4)),
+                max_paths=int(args.get("max_paths", 8)),
+                max_tokens=int(args.get("max_tokens", 1800)),
+            )
+        elif name == "get_architecture_summary":
+            data = generate_compact_architecture_summary(
+                tenant_id=ctx.tenant_id,
+                project_id=project_id,
+                max_repos=int(args.get("max_repos", 20)),
             )
         else:
             raise HTTPException(status_code=400, detail={"code": "UNKNOWN_TOOL", "message": f"Unknown MCP tool: {name}"})

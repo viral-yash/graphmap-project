@@ -264,7 +264,7 @@ def test_full_platform_workflow_and_cross_tenant_isolation():
         assert init_res.json()["result"]["serverInfo"]["name"] == "ecip-mcp-local"
 
         tools_res = client.post("/mcp", headers=mcp_headers, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-        assert len(tools_res.json()["result"]["tools"]) == 7
+        assert len(tools_res.json()["result"]["tools"]) == 10
 
         dict_res = client.get(f"/api/v1/projects/{pid}/dictionary?max_terms=20", headers=headers)
         assert dict_res.status_code == 200
@@ -273,13 +273,16 @@ def test_full_platform_workflow_and_cross_tenant_isolation():
         for idx, (tool_name, args) in enumerate(
             [
                 ("search_enterprise_context", {"project_id": pid, "query": "order.created.v1", "compact": True}),
-                ("search_enterprise_context", {"project_id": pid, "query": "order", "path_prefix": "service.py", "compact": True}),
+                ("search_enterprise_context", {"project_id": pid, "query": "order", "path_prefix": "service.py", "compact": True, "prefer_impl": True}),
                 ("get_dependencies", {"project_id": pid, "entity_id": ents[0]["entity_id"], "compact": True}),
-                ("analyze_change_impact", {"project_id": pid, "change_description": "payments-service", "compact": True, "max_impacts": 10}),
+                ("analyze_change_impact", {"project_id": pid, "change_description": "Please update the payments-service logic", "compact": True, "max_impacts": 10}),
                 ("get_evidence", {"project_id": pid, "evidence_id": "ev_pay_charge", "max_chars": 120}),
                 ("get_project_dictionary", {"project_id": pid, "max_terms": 20}),
-                ("get_change_context", {"project_id": pid, "query": "handle_order", "include_snippets": True, "max_tokens": 1200}),
+                ("get_change_context", {"project_id": pid, "query": "handle_order", "include_snippets": True, "include_callers": True, "include_flow": True, "max_tokens": 1200}),
                 ("get_file_outline", {"project_id": pid, "file_path": "service.py"}),
+                ("find_callers", {"project_id": pid, "target": "payments-service", "include_indirect": True}),
+                ("trace_execution_flow", {"project_id": pid, "start": "payments-service", "direction": "both", "max_depth": 3}),
+                ("get_architecture_summary", {"project_id": pid, "max_repos": 10}),
             ],
             start=2,
         ):
@@ -302,12 +305,23 @@ def test_full_platform_workflow_and_cross_tenant_isolation():
             if tool_name == "analyze_change_impact":
                 assert "impacts" in payload
                 assert "evidence" not in payload
+                assert payload["status"] == "OK"
             if tool_name == "get_change_context":
                 assert payload["status"] == "OK"
                 assert any("service.py" in f["file"] for f in payload["files"])
             if tool_name == "get_file_outline":
                 assert payload["status"] == "OK"
                 assert any(s["name"] == "handle_order" for s in payload["symbols"])
+            if tool_name == "find_callers":
+                assert payload["status"] == "OK"
+                assert "direct_callers" in payload
+            if tool_name == "trace_execution_flow":
+                assert payload["status"] == "OK"
+                assert "flows" in payload
+            if tool_name == "get_architecture_summary":
+                assert payload["status"] == "OK"
+                assert payload["totals"]["entities"] >= 10
+                assert len(payload["repos"]) >= 1
 
         # Verify max_tokens truncation works on compact MCP calls
         tiny_ctx = client.post(

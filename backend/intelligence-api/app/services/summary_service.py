@@ -101,6 +101,45 @@ def generate_project_summary(tenant_id: str, project_id: str) -> dict[str, Any]:
         """, (tenant_id, project_id, snapshot_id)):
             by_type.setdefault(row["entity_type"], []).append(row)
             by_repo.setdefault(row["source_resource_id"], []).append(row)
+    total_entities = sum(types.values())
+    total_edges = sum(statuses.values())
+    with connect_db() as conn:
+        rel_type_rows = conn.execute(
+            """SELECT relationship_type, COUNT(*) AS cnt
+               FROM graph_relationships
+               WHERE tenant_id=? AND project_id=? AND graph_version_id=?
+               GROUP BY relationship_type ORDER BY cnt DESC""",
+            (tenant_id, project_id, snapshot_id),
+        ).fetchall()
+        repo_edge_rows = conn.execute(
+            """SELECT source_resource_id, COUNT(*) AS cnt
+               FROM graph_relationships
+               WHERE tenant_id=? AND project_id=? AND graph_version_id=? AND relationship_type != 'CONTAINS'
+               GROUP BY source_resource_id""",
+            (tenant_id, project_id, snapshot_id),
+        ).fetchall()
+
+    repo_dep_edges = {r["source_resource_id"]: int(r["cnt"]) for r in repo_edge_rows}
+
+    def _classify_repo_role(full_name: str, langs: Counter[str], tcounts: dict[str, int]) -> str:
+        low = full_name.lower()
+        if any(k in low for k in ("frontend", "web", "ui", "portal", "dashboard")):
+            return "frontend"
+        if any(k in low for k in ("infra", "iac", "cdk", "terraform", "k8s", "helm")):
+            return "infrastructure"
+        if any(k in low for k in ("chat", "bot", "forecast", "ai-", "ml", "recommend", "llm")):
+            return "ai_ml_service"
+        if any(k in low for k in ("worker", "ingest", "pipeline", "etl", "batch")):
+            return "worker"
+        if any(k in low for k in ("lib", "common", "shared", "sdk", "util")):
+            return "shared_library"
+        if tcounts.get("Endpoint", 0) > 0 or any(k in low for k in ("backend", "api", "service", "server")):
+            return "backend_api"
+        if langs.get("typescript", 0) + langs.get("javascript", 0) > langs.get("python", 0) + langs.get("java", 0):
+            return "frontend_or_node"
+        if tcounts.get("Test", 0) > tcounts.get("Function", 0) and tcounts.get("Test", 0) > 0:
+            return "tests"
+        return "service"
 
     # Gather README / doc excerpts per repository/source
     readme_by_repo: dict[str, tuple[str, str]] = {}  # resource_id -> (excerpt, evidence_id)
@@ -130,12 +169,19 @@ def generate_project_summary(tenant_id: str, project_id: str) -> dict[str, Any]:
         seen_jobs.add(j["source_resource_id"])
         unsupported_files += int(s.get("unsupported_files", 0))
 
-    # Build per-repository summaries
+    # Build per-repository summaries with exact counts & architectural roles
     repo_summaries: list[dict[str, Any]] = []
     for repo in repo_rows:
         rid = repo["id"]
         repo_ents = by_repo.get(rid, [])
         repo_langs = languages.get(rid, Counter())
+        tcounts = Counter(e["entity_type"] for e in repo_ents)
+        role = _classify_repo_role(repo["full_name"], repo_langs, tcounts)
+        entrypoints = [
+            e["display_name"]
+            for e in repo_ents
+            if e["entity_type"] in ("Endpoint", "Event", "Service")
+        ][:6]
         key_symbols = [
             e["display_name"]
             for e in repo_ents
@@ -145,25 +191,30 @@ def generate_project_summary(tenant_id: str, project_id: str) -> dict[str, Any]:
             key_symbols = [e["display_name"] for e in repo_ents if e["entity_type"] == "Function"][:6]
 
         readme_info = readme_by_repo.get(rid)
+        exact_ent_count = len(repo_ents)
         if readme_info:
             desc, ev_id = readme_info
             used_evidence_ids.append(ev_id)
             source = "readme"
         elif key_symbols:
-            desc = f"Contains {len(repo_ents)} indexed entities including: {', '.join(key_symbols[:4])}."
+            desc = f"Role: {role.replace('_', ' ')}. Contains {exact_ent_count} indexed entities including: {', '.join(key_symbols[:4])}."
             source = "static_analysis"
         else:
-            desc = "Repository is registered, with limited parsed symbol metadata."
+            desc = f"Repository registered ({exact_ent_count} indexed entities) with limited parsed symbol metadata."
             source = "metadata"
 
         repo_summaries.append(
             {
                 "id": rid,
                 "full_name": repo["full_name"],
+                "role": role,
                 "default_branch": repo["default_branch"],
                 "last_commit_sha": repo["last_commit_sha"],
                 "languages": [l for l, _ in repo_langs.most_common(4)],
-                "entity_count": len(repo_ents),
+                "entity_count": exact_ent_count,
+                "file_count": tcounts.get("File", 0),
+                "dependency_edges": repo_dep_edges.get(rid, 0),
+                "entrypoints": entrypoints,
                 "summary": desc,
                 "summary_source": source,
                 "key_symbols": key_symbols,
@@ -179,7 +230,7 @@ def generate_project_summary(tenant_id: str, project_id: str) -> dict[str, Any]:
         lang_phrase = f" written primarily in {', '.join(top_langs)}" if top_langs else ""
         overview_parts.append(
             f"It indexes {len(repo_summaries)} repositor{'y' if len(repo_summaries) == 1 else 'ies'}{lang_phrase}, "
-            f"mapping {sum(types.values())} canonical entities and {sum(statuses.values())} relationships."
+            f"mapping {total_entities} canonical entities and {total_edges} relationships."
         )
     if doc_excerpts:
         doc_name, doc_text, doc_ev = doc_excerpts[0]
@@ -203,7 +254,12 @@ def generate_project_summary(tenant_id: str, project_id: str) -> dict[str, Any]:
         "project_name": proj["name"],
         "graph_version_id": snapshot_id,
         "status": "OK",
-        "overview": " ".join(overview_parts) or f"{proj['name']} contains {sum(types.values())} indexed entities.",
+        "overview": " ".join(overview_parts) or f"{proj['name']} contains {total_entities} indexed entities.",
+        "totals": {
+            "entities": total_entities,
+            "relationships": total_edges,
+            "relationship_breakdown": {r["relationship_type"]: int(r["cnt"]) for r in rel_type_rows},
+        },
         "languages": [{"language": l, "files": c} for l, c in lang_counts.most_common()],
         "repositories": repo_summaries,
         "documents": [dict(d) for d in doc_rows],
@@ -221,6 +277,40 @@ def generate_project_summary(tenant_id: str, project_id: str) -> dict[str, Any]:
             "gaps": gaps,
         },
         "evidence_ids": list(dict.fromkeys(used_evidence_ids)),
+    }
+
+
+def generate_compact_architecture_summary(
+    tenant_id: str,
+    project_id: str,
+    max_repos: int = 20,
+) -> dict[str, Any]:
+    """Token-efficient repository-level architecture summary for MCP agents."""
+    full = generate_project_summary(tenant_id, project_id)
+    if full.get("status") != "OK":
+        return {"status": full.get("status", "INSUFFICIENT_EVIDENCE"), "project": full.get("project_name"), "repos": []}
+    compact_repos = []
+    for r in full.get("repositories", [])[:max_repos]:
+        entry: dict[str, Any] = {
+            "repo": r["full_name"],
+            "role": r.get("role", "service"),
+            "files": r.get("file_count", 0),
+            "entities": r.get("entity_count", 0),
+            "deps": r.get("dependency_edges", 0),
+        }
+        if r.get("languages"):
+            entry["langs"] = r["languages"][:3]
+        if r.get("entrypoints"):
+            entry["entrypoints"] = r["entrypoints"][:4]
+        elif r.get("key_symbols"):
+            entry["symbols"] = r["key_symbols"][:4]
+        compact_repos.append(entry)
+    return {
+        "status": "OK",
+        "project": full["project_name"],
+        "totals": full.get("totals", {}),
+        "langs": [f"{l['language']}:{l['files']}" for l in full.get("languages", [])[:6]],
+        "repos": compact_repos,
     }
 
 

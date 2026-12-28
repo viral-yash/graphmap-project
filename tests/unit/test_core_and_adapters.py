@@ -266,3 +266,45 @@ def test_graph_and_vector_repositories_crud_traversal_and_delete():
 
     gr.delete_snapshot("t1", "p1", "s1")
     vr.delete_snapshot("t1", "p1", "s1")
+
+
+def test_impl_vs_test_search_ranking_and_rrf():
+    from libs.adapters.vector.embeddings import reciprocal_rank_fusion
+    from libs.adapters.vector.repository import is_test_path, query_asks_for_tests
+
+    assert is_test_path("tests/test_sdp_client.py") is True
+    assert is_test_path("src/client/sdp.test.ts") is True
+    assert is_test_path("layers/python/common_utils/sdp_client.py") is False
+    assert query_asks_for_tests("update sdp client timeout") is False
+    assert query_asks_for_tests("add unit test for sdp client") is True
+
+    tmp = tempfile.mkdtemp(prefix="ecip_rank_unit_")
+    vr = LocalVectorRepository(Path(tmp) / "v.db")
+    vr.upsert_chunk({
+        "chunk_id": "c_test", "tenant_id": "t1", "project_id": "p1",
+        "graph_version_id": "s1", "source_type": "github",
+        "source_resource_id": "r1", "file_path": "tests/test_sdp_client.py",
+        "symbol_fqn": "tests/test_sdp_client.py::test_sdp_client",
+        "text": "def test_sdp_client(): sdp_client = SdpClient()",
+    })
+    vr.upsert_chunk({
+        "chunk_id": "c_impl", "tenant_id": "t1", "project_id": "p1",
+        "graph_version_id": "s1", "source_type": "github",
+        "source_resource_id": "r1", "file_path": "src/sdp_client.py",
+        "symbol_fqn": "src/sdp_client.py::SdpClient",
+        "text": "class SdpClient: pass",
+    })
+    ranked = vr.hybrid_search("t1", "p1", "s1", "sdp_client", dedupe_by_file=True, prefer_impl=True)
+    assert len(ranked) == 2
+    assert ranked[0]["file_path"] == "src/sdp_client.py"
+    assert ranked[0]["is_test"] is False
+    assert ranked[1]["is_test"] is True
+
+    only_impl = vr.hybrid_search("t1", "p1", "s1", "sdp_client", include_tests=False)
+    assert [r["file_path"] for r in only_impl] == ["src/sdp_client.py"]
+
+    fused = reciprocal_rank_fusion([
+        [{"chunk_id": "a"}, {"chunk_id": "b"}],
+        [{"chunk_id": "b"}, {"chunk_id": "c"}],
+    ])
+    assert fused[0]["chunk_id"] == "b"

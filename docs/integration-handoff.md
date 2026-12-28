@@ -1,5 +1,20 @@
 # Shared integration handoff
 
+## MCP & retrieval intelligence (P0/P1 + P2 scaffold) · 2026-12-28 13:06 UTC
+
+Antigravity implementation `33bfd3a` (baseline `dev` `432d8c9`, `codex` `bd98194`, `main` `709877e`) adds:
+- NL entity resolution (`resolve_entities`) with stopword/generic-symbol filtering and multi-token boosting.
+- Impl-vs-test ranking in `vector/repository.py` (`is_test_path`, `query_asks_for_tests`, `prefer_impl`, `include_tests`).
+- New MCP tools `find_callers`, `trace_execution_flow` (with stdlib hub filtering), and `get_architecture_summary` (exact SQL aggregations + repo roles). MCP server version `1.2.0` (`10` tools).
+- Enhanced `get_change_context` with `include_callers`, `include_flow`, `prefer_impl`, `include_tests`.
+- P2 pluggable `EmbeddingProvider` + `reciprocal_rank_fusion()` scaffold in `backend/libs/adapters/vector/embeddings.py` (no fake embeddings).
+- **Checks:** `pytest -q tests` → **16 passed**; `npm.cmd run build` → **succeeded**; `Eagle-Lens` NL resolve, impl-first search, flow noise filtering, and exact SQL architecture summary (`21,532` entities / `22,497` edges in ~554 tokens) all verified.
+- **Overlap / conflicts:** Zero overlap with Codex's parser/call-graph files; `origin/dev` had not moved since `432d8c9`.
+- **Recommendations for Codex:**
+  1. Rescan `Eagle-Lens` (and/or extend `python_calls.py` + Java/JS/TS cross-file `CALLS`/`IMPORTS`) — `find_callers` and `trace_execution_flow` are already wired to display real `CALLS` chains with `INFERRED` status as soon as those edges exist.
+  2. Emit exact call-site `line_start`/`line_end` on edges and keep `attributes.path`/`language` populated so `get_architecture_summary` and `find_callers` stay exact.
+  3. Consider skipping stdlib imports (`__future__`, `os`, `json`, etc.) or tagging them `is_stdlib: true` at parse time to shrink graph noise.
+
 ## Cloudflare Quick Tunnel local sharing · 2026-12-28 12:46 UTC
 
 Antigravity commit `6e19dac` (baseline `dev` `04990bc`, `codex` `bd98194`, `main` `709877e`) adds `allowedHosts: ['.trycloudflare.com']` in `frontend/vite.config.ts` and `scripts/share-local.ps1` for free local HTTPS demos/MCP sharing.

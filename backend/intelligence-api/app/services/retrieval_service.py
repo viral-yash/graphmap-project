@@ -16,8 +16,178 @@ from typing import Any, Optional
 from app.core.config import DEFAULT_MAX_DEPTH, IMPACT_MAX_DEPTH, MAX_GRAPH_EDGES, MAX_GRAPH_NODES
 from app.db.database import connect_db
 from app.services.stores import get_active_snapshot_id, graph_repo, vector_repo
+from libs.adapters.vector.repository import is_test_path, query_asks_for_tests
 from libs.contracts.models import utc_now_iso
 from libs.ontology.schema import EntityType, ImpactCategory, VerificationStatus
+
+_NL_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "about", "what",
+    "where", "when", "which", "who", "how", "does", "did", "can", "could", "would",
+    "should", "will", "have", "has", "had", "been", "being", "are", "was", "were",
+    "change", "update", "modify", "edit", "fix", "add", "remove", "delete", "refactor",
+    "show", "find", "list", "give", "tell", "explain", "trace", "check", "need",
+    "want", "make", "code", "file", "files", "function", "method", "class", "module",
+    "repo", "repository", "project", "service", "all", "our", "your", "their", "some",
+})
+
+_FLOW_REL_PRIORITY = {
+    "CALLS": 0,
+    "IMPLEMENTS": 1,
+    "PUBLISHES": 2,
+    "CONSUMES": 2,
+    "READS_FROM": 3,
+    "WRITES_TO": 3,
+    "DEPENDS_ON": 4,
+    "REFERENCES": 5,
+    "TESTS": 6,
+}
+
+_CALLER_REL_TYPES = frozenset({
+    "CALLS", "DEPENDS_ON", "REFERENCES", "IMPLEMENTS", "TESTS",
+})
+
+
+_NOISE_PACKAGES = frozenset({
+    "__future__", "os", "sys", "re", "json", "typing", "time", "datetime", "uuid",
+    "math", "hashlib", "logging", "pathlib", "collections", "functools", "itertools",
+    "abc", "io", "copy", "dataclasses", "enum", "base64", "hmac", "secrets", "urllib",
+    "http", "asyncio", "threading", "subprocess", "tempfile", "shutil", "unittest",
+    "pytest", "boto3", "botocore", "botocore.exceptions", "typing_extensions",
+    "pydantic", "fastapi", "starlette", "requests", "httpx", "traceback", "warnings",
+})
+
+
+def _extract_nl_tokens(text: str) -> list[str]:
+    raw_parts = re.findall(r"[A-Za-z0-9_./:-]+", text or "")
+    tokens: list[str] = []
+    for part in raw_parts:
+        low = part.lower().strip(".,:;!?()[]{}")
+        if not low:
+            continue
+        if len(low) >= 3 and low not in _NL_STOPWORDS:
+            tokens.append(low)
+        # Split snake_case / kebab-case / path fragments
+        for sub in re.split(r"[_./:-]+", part):
+            # Split CamelCase words
+            camel = re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|[0-9]+", sub)
+            for piece in (camel or [sub]):
+                p_low = piece.lower()
+                if len(p_low) >= 3 and p_low not in _NL_STOPWORDS:
+                    tokens.append(p_low)
+    return list(dict.fromkeys(tokens))
+
+
+def _is_test_entity(e: dict[str, Any]) -> bool:
+    if e.get("entity_type") == EntityType.TEST.value:
+        return True
+    path = (e.get("attributes") or {}).get("path") or e.get("display_name") or ""
+    return is_test_path(str(path))
+
+
+def resolve_entities(
+    tenant_id: str,
+    project_id: str,
+    snapshot_id: str,
+    query: str,
+    *,
+    max_results: int = 5,
+    prefer_impl: bool = True,
+) -> list[dict[str, Any]]:
+    """Resolve natural-language text or identifiers to ranked graph entities.
+
+    Scoring order: exact full match > exact file basename/stem > whole-word
+    symbol match > multi-token overlap. Prefers implementation entities over
+    test entities unless the query explicitly asks for tests.
+    """
+    q_clean = (query or "").strip()
+    if not q_clean:
+        return []
+    q_lower = q_clean.lower()
+    has_file_ext = bool(re.search(r"\b[\w-]+\.(py|ts|tsx|js|jsx|java|yml|yaml|json|md|sql)\b", q_lower))
+    wants_tests = query_asks_for_tests(q_clean)
+    nl_tokens = _extract_nl_tokens(q_clean)
+    nl_token_set = set(nl_tokens)
+
+    type_priority = {
+        "File": 0 if has_file_ext else 3,
+        "Endpoint": 1, "Service": 1, "Event": 2, "Class": 2,
+        "Function": 2, "Method": 2, "Table": 3, "Package": 4,
+        "Test": 6 if not wants_tests else 1, "Document": 5, "JiraIssue": 5,
+    }
+
+    def _basename_stem(name: str) -> str:
+        base = name.rsplit("/", 1)[-1].lower()
+        return base.rsplit(".", 1)[0] if "." in base else base
+
+    def _whole_word_in(needle: str, haystack: str) -> bool:
+        if not needle or len(needle) < 3:
+            return False
+        return bool(re.search(r"(?<![a-z0-9_])" + re.escape(needle) + r"(?![a-z0-9_])", haystack))
+
+    all_ents = graph_repo.list_entities(tenant_id, project_id, snapshot_id, limit=50000)
+    scored: list[tuple[float, int, int, dict[str, Any], str]] = []
+
+    for e in all_ents:
+        name = e["display_name"]
+        name_l = name.lower()
+        base_l = name_l.rsplit("/", 1)[-1]
+        stem = _basename_stem(name_l)
+        etype = e["entity_type"]
+        is_test = _is_test_entity(e)
+
+        score = 0.0
+        reason = ""
+
+        if name_l == q_lower or (etype == "File" and base_l == q_lower):
+            score = 1.0
+            reason = "exact_match"
+        elif etype == "File" and len(base_l) >= 4 and base_l in q_lower:
+            score = 0.94
+            reason = "exact_filename"
+        elif etype == "File" and not has_file_ext and len(stem) >= 4 and _whole_word_in(stem, q_lower):
+            score = 0.88
+            reason = "filename_stem"
+        elif etype != "File" and name_l not in _NL_STOPWORDS and _whole_word_in(name_l, q_lower):
+            # Penalize very generic single-word names so multi-token domain matches win
+            is_generic = name_l in {"client", "service", "handler", "config", "helper", "utils", "data", "item", "user", "error", "status", "result", "response", "request", "model", "schema", "index", "main"}
+            if is_generic and len(nl_token_set) >= 2:
+                score = 0.42
+            else:
+                score = 0.92 if etype in ("Endpoint", "Service", "Class", "Function", "Method", "Event") else 0.78
+            reason = "whole_word_symbol"
+        elif nl_token_set:
+            ent_tokens = set(_extract_nl_tokens(name))
+            if ent_tokens:
+                overlap = nl_token_set & ent_tokens
+                if overlap:
+                    recall_ratio = len(overlap) / len(nl_token_set)
+                    prec_ratio = len(overlap) / len(ent_tokens)
+                    if len(overlap) >= 2 or (len(nl_token_set) == 1 and prec_ratio >= 0.5):
+                        score = 0.50 * recall_ratio + 0.35 * prec_ratio
+                        if len(overlap) >= 2:
+                            score += 0.15
+                        if any(tok in name_l for tok in overlap if len(tok) >= 5):
+                            score += 0.08
+                        score = min(score, 0.96)
+                        reason = f"token_overlap:{','.join(sorted(overlap)[:3])}"
+
+        if score <= 0.0:
+            continue
+
+        if prefer_impl and not wants_tests:
+            if is_test:
+                score *= 0.72
+            else:
+                score = min(score * 1.05, 1.0)
+
+        t_prio = type_priority.get(etype, 7)
+        scored.append((round(score, 4), -t_prio, len(name), e, reason))
+
+    scored.sort(key=lambda item: (item[0], item[1], -item[2]), reverse=True)
+    results: list[dict[str, Any]] = []
+    for s, _tp, _ln, ent, reason in scored[:max_results]:
+        results.append({**ent, "_confidence": s, "_match_reason": reason})
+    return results
 
 _IMPACT_CAT_SHORT = {
     "DIRECT_VERIFIED": "DIRECT",
@@ -195,6 +365,8 @@ def search_enterprise_context(
     limit: int = 20,
     dedupe_by_file: bool = True,
     compact: bool = False,
+    prefer_impl: bool = True,
+    include_tests: bool = True,
     max_tokens: Optional[int] = None,
 ) -> dict[str, Any]:
     request_id = str(uuid.uuid4())
@@ -217,9 +389,10 @@ def search_enterprise_context(
             }
         return base_empty
 
-    fetch_limit = min(limit * 3, 200) if path_prefix else limit
+    fetch_limit = min(limit * 3, 200) if (path_prefix or prefer_impl or not include_tests) else limit
+    wants_tests = query_asks_for_tests(query)
 
-    # 1. Exact / deterministic entity search
+    # 1. Exact / deterministic entity search (prefer implementation over test entities)
     entities = graph_repo.list_entities(
         tenant_id=tenant_id,
         project_id=project_id,
@@ -233,9 +406,13 @@ def search_enterprise_context(
             e for e in entities
             if _matches_path_prefix((e.get("attributes") or {}).get("path") or e.get("display_name"), path_prefix)
         ]
+    if not include_tests:
+        entities = [e for e in entities if not _is_test_entity(e)]
+    elif prefer_impl and not wants_tests:
+        entities.sort(key=lambda e: (1 if _is_test_entity(e) else 0, e["entity_type"], e["display_name"]))
     entities = entities[:limit]
 
-    # 2. Hybrid vector/lexical search over indexed chunks (deduplicated per file for high recall)
+    # 2. Hybrid vector/lexical search over indexed chunks (deduplicated per file + impl-first)
     chunks = vector_repo.hybrid_search(
         tenant_id=tenant_id,
         project_id=project_id,
@@ -244,6 +421,8 @@ def search_enterprise_context(
         source_types=source_types,
         limit=fetch_limit,
         dedupe_by_file=dedupe_by_file,
+        prefer_impl=prefer_impl,
+        include_tests=include_tests,
     )
     if path_prefix:
         chunks = [c for c in chunks if _matches_path_prefix(c.get("file_path"), path_prefix)]
@@ -337,59 +516,16 @@ def analyze_change_impact(
             "created_at": now,
         }
 
-    # Resolve target entity (explicit ID or deterministic search from description keywords)
+    # Resolve target entity (explicit ID or natural-language resolver)
     seed_entities: list[dict[str, Any]] = []
     if target_entity_id:
         ent = graph_repo.get_entity(tenant_id, project_id, snapshot_id, target_entity_id)
         if ent:
             seed_entities.append(ent)
     else:
-        desc_lower = change_description.lower()
-        has_file_ext = bool(re.search(r"\b\w+\.(py|ts|tsx|js|jsx|java|yml|yaml|json|md)\b", desc_lower))
-        symbol_priority = {
-            "File": 0 if has_file_ext else 9,
-            "Service": 1, "Endpoint": 2, "Event": 3, "Class": 4,
-            "Function": 5, "Table": 6, "Test": 7, "JiraIssue": 8, "Document": 8,
-        }
-        # Query ALL entities in the active snapshot (no 500-row cap)
-        all_ents = graph_repo.list_entities(tenant_id, project_id, snapshot_id, limit=50000)
-
-        def _basename_stem(name: str) -> str:
-            base = name.rsplit("/", 1)[-1].lower()
-            return base.rsplit(".", 1)[0] if "." in base else base
-
-        def _whole_word_in(needle: str, haystack: str) -> bool:
-            if not needle or len(needle) < 3:
-                return False
-            return bool(re.search(r"(?<![a-z0-9_])" + re.escape(needle) + r"(?![a-z0-9_])", haystack))
-
-        # Pass 1: exact full display_name, exact file basename/stem, or whole-word match
-        exact_matches = []
-        for e in all_ents:
-            name_lower = e["display_name"].lower()
-            base_lower = name_lower.rsplit("/", 1)[-1]
-            stem = _basename_stem(name_lower)
-            if e["entity_type"] == "File":
-                if (len(base_lower) >= 4 and base_lower in desc_lower) or (
-                    not has_file_ext and _whole_word_in(stem, desc_lower) and len(stem) >= 5
-                ):
-                    exact_matches.append(e)
-            elif _whole_word_in(name_lower, desc_lower):
-                exact_matches.append(e)
-
-        exact_matches.sort(
-            key=lambda e: (symbol_priority.get(e["entity_type"], 9), -len(e["display_name"]))
+        seed_entities = resolve_entities(
+            tenant_id, project_id, snapshot_id, change_description, max_results=5, prefer_impl=True
         )
-        seed_entities = exact_matches[:5]
-        if not seed_entities:
-            # Pass 2: fallback token match, preferring specific symbols over filenames
-            tokens = [t.strip(".,:;!?()[]{}") for t in desc_lower.split() if len(t) >= 4]
-            candidates = [
-                e for e in all_ents
-                if any(t in e["display_name"].lower() for t in tokens)
-            ]
-            candidates.sort(key=lambda e: symbol_priority.get(e["entity_type"], 9))
-            seed_entities = candidates[:3]
 
     impacts_by_entity: dict[str, dict[str, Any]] = {}
     all_ev_ids: list[str] = []
@@ -578,13 +714,18 @@ def get_change_context(
     path_prefix: Optional[str] = None,
     max_files: int = 15,
     include_impacts: bool = True,
+    include_callers: bool = False,
+    include_flow: bool = False,
     include_snippets: bool = False,
+    prefer_impl: bool = True,
+    include_tests: bool = True,
     max_tokens: int = 2500,
 ) -> dict[str, Any]:
     """Single-call, token-budgeted edit planner for AI coding assistants.
 
-    Merges deduplicated hybrid search hits, matched symbols per file, compact
-    change-impact results, and related tests into one tight payload.
+    Merges NL-resolved entities, deduplicated hybrid search hits (impl ranked
+    above tests by default), optional compact impacts, callers, flow traces,
+    and related tests into one tight payload.
     """
     snapshot_id = get_active_snapshot_id(tenant_id, project_id)
     if not snapshot_id:
@@ -597,7 +738,7 @@ def get_change_context(
         }
 
     file_cap = min(max(max_files, 1), 60)
-    search_limit = min(file_cap * 3, 120) if path_prefix else file_cap
+    search_limit = min(file_cap * 3, 120) if (path_prefix or prefer_impl or not include_tests) else file_cap
 
     raw_chunks = vector_repo.hybrid_search(
         tenant_id=tenant_id,
@@ -606,16 +747,14 @@ def get_change_context(
         query=query,
         limit=search_limit,
         dedupe_by_file=True,
+        prefer_impl=prefer_impl,
+        include_tests=include_tests,
     )
     if path_prefix:
         raw_chunks = [c for c in raw_chunks if _matches_path_prefix(c.get("file_path"), path_prefix)]
 
-    matched_entities = graph_repo.list_entities(
-        tenant_id=tenant_id,
-        project_id=project_id,
-        graph_version_id=snapshot_id,
-        search=query if query.strip() else None,
-        limit=min(file_cap * 4, 120),
+    matched_entities = resolve_entities(
+        tenant_id, project_id, snapshot_id, query, max_results=min(file_cap * 3, 40), prefer_impl=prefer_impl
     )
 
     symbols_by_file: dict[str, list[str]] = {}
@@ -643,6 +782,8 @@ def get_change_context(
             "file": fp,
             "score": c["score"],
         }
+        if c.get("is_test"):
+            entry["test"] = True
         repo = (c.get("metadata") or {}).get("repository")
         if repo:
             entry["repo"] = repo
@@ -654,18 +795,21 @@ def get_change_context(
         if include_snippets and c.get("excerpt"):
             entry["snippet"] = c["excerpt"][:240]
         files.append(entry)
-        if "test" in fp.lower() and fp not in test_refs:
+        if is_test_path(fp) and fp not in test_refs:
             test_refs.append(fp)
 
-    # Also include files that had symbol matches but didn't appear in top chunks
+    # Also include files that had NL-resolved symbol matches but didn't appear in top chunks
     for fp, syms in symbols_by_file.items():
         if len(files) >= file_cap:
             break
         if fp in seen_paths:
             continue
         seen_paths.add(fp)
-        files.append({"file": fp, "symbols": syms})
-        if "test" in fp.lower() and fp not in test_refs:
+        entry = {"file": fp, "symbols": syms}
+        if is_test_path(fp):
+            entry["test"] = True
+        files.append(entry)
+        if is_test_path(fp) and fp not in test_refs:
             test_refs.append(fp)
 
     impacts: list[dict[str, Any]] = []
@@ -692,7 +836,228 @@ def get_change_context(
         "impacts": impacts,
         "tests": test_refs[:15],
     }
-    return _trim_to_token_budget(payload, ["impacts", "files", "tests"], max_tokens)
+    trim_keys = ["impacts", "files", "tests"]
+
+    if include_callers:
+        callers_res = find_callers(
+            tenant_id=tenant_id,
+            project_id=project_id,
+            target=query,
+            include_indirect=False,
+            max_results=10,
+        )
+        if callers_res.get("direct_callers"):
+            payload["callers"] = callers_res["direct_callers"]
+            trim_keys.insert(0, "callers")
+
+    if include_flow:
+        flow_res = trace_execution_flow(
+            tenant_id=tenant_id,
+            project_id=project_id,
+            start=query,
+            max_depth=3,
+            max_paths=5,
+        )
+        if flow_res.get("flows"):
+            payload["flows"] = flow_res["flows"]
+            trim_keys.insert(0, "flows")
+
+    return _trim_to_token_budget(payload, trim_keys, max_tokens)
+
+
+def find_callers(
+    *,
+    tenant_id: str,
+    project_id: str,
+    target: str,
+    target_entity_id: Optional[str] = None,
+    include_indirect: bool = False,
+    max_depth: int = 2,
+    max_results: int = 30,
+    max_tokens: int = 1500,
+) -> dict[str, Any]:
+    """Find direct (and optionally indirect) inbound callers/dependents of a symbol or file."""
+    snapshot_id = get_active_snapshot_id(tenant_id, project_id)
+    if not snapshot_id:
+        return {"status": "INSUFFICIENT_EVIDENCE", "target": target, "direct_callers": [], "indirect_callers": []}
+
+    root = None
+    if target_entity_id:
+        root = graph_repo.get_entity(tenant_id, project_id, snapshot_id, target_entity_id)
+    if not root:
+        candidates = resolve_entities(tenant_id, project_id, snapshot_id, target, max_results=3, prefer_impl=True)
+        root = candidates[0] if candidates else None
+    if not root:
+        return {"status": "INSUFFICIENT_EVIDENCE", "target": target, "direct_callers": [], "indirect_callers": []}
+
+    depth_cap = min(max(max_depth, 1), 4) if include_indirect else 1
+    trav = graph_repo.traverse_dependencies(
+        tenant_id=tenant_id,
+        project_id=project_id,
+        graph_version_id=snapshot_id,
+        entity_id=root["entity_id"],
+        direction="inbound",
+        relationship_types=list(_CALLER_REL_TYPES),
+        max_depth=depth_cap,
+        max_nodes=200,
+        max_edges=400,
+    )
+    node_by_id = {n["entity_id"]: n for n in trav.get("nodes", [])}
+
+    direct: list[dict[str, Any]] = []
+    indirect: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for p in trav.get("paths", []):
+        caller_id = p["target_entity_id"]
+        if caller_id == root["entity_id"] or caller_id in seen_ids:
+            continue
+        caller = node_by_id.get(caller_id)
+        if not caller:
+            continue
+        seen_ids.add(caller_id)
+        attrs = caller.get("attributes") or {}
+        item: dict[str, Any] = {
+            "from": caller["display_name"],
+            "type": caller["entity_type"],
+            "rel": p["relationship_type"],
+        }
+        if attrs.get("path") and attrs.get("path") != caller["display_name"]:
+            item["file"] = attrs["path"]
+        if attrs.get("line_start") is not None:
+            item["lines"] = [attrs["line_start"], attrs["line_end"]] if attrs.get("line_end") is not None else [attrs["line_start"]]
+        if p.get("verification_status") and p["verification_status"] != VerificationStatus.VERIFIED.value:
+            item["status"] = p["verification_status"]
+        if p["depth"] == 1:
+            direct.append(item)
+        elif include_indirect:
+            path_names = [node_by_id[eid]["display_name"] for eid in p.get("path_entity_ids", []) if eid in node_by_id]
+            item["hop"] = p["depth"]
+            item["via"] = " <- ".join(path_names)
+            indirect.append(item)
+
+    # Prefer actual CALLS over generic DEPENDS_ON/REFERENCES
+    direct.sort(key=lambda x: (_FLOW_REL_PRIORITY.get(x["rel"], 9), x["from"]))
+    indirect.sort(key=lambda x: (x.get("hop", 9), _FLOW_REL_PRIORITY.get(x["rel"], 9), x["from"]))
+
+    payload: dict[str, Any] = {
+        "status": "OK",
+        "target": _compact_entity(root),
+        "total_callers": len(direct) + len(indirect),
+        "direct_callers": direct[:max_results],
+    }
+    trim_keys = ["direct_callers"]
+    if include_indirect:
+        payload["indirect_callers"] = indirect[:max_results]
+        trim_keys.append("indirect_callers")
+    if not direct and not indirect:
+        payload["coverage_note"] = (
+            "No inbound CALLS/DEPENDS_ON/REFERENCES edges recorded for this target in the active snapshot."
+        )
+    if trav.get("truncated"):
+        payload["truncated"] = True
+    return _trim_to_token_budget(payload, trim_keys, max_tokens)
+
+
+def trace_execution_flow(
+    *,
+    tenant_id: str,
+    project_id: str,
+    start: str,
+    start_entity_id: Optional[str] = None,
+    direction: str = "outbound",
+    max_depth: int = 4,
+    max_paths: int = 8,
+    max_tokens: int = 1800,
+) -> dict[str, Any]:
+    """Trace directed execution / dependency chains from a starting symbol, endpoint, or file."""
+    snapshot_id = get_active_snapshot_id(tenant_id, project_id)
+    if not snapshot_id:
+        return {"status": "INSUFFICIENT_EVIDENCE", "start": start, "flows": []}
+
+    root = None
+    if start_entity_id:
+        root = graph_repo.get_entity(tenant_id, project_id, snapshot_id, start_entity_id)
+    if not root:
+        candidates = resolve_entities(tenant_id, project_id, snapshot_id, start, max_results=3, prefer_impl=True)
+        root = candidates[0] if candidates else None
+    if not root:
+        return {"status": "INSUFFICIENT_EVIDENCE", "start": start, "flows": []}
+
+    dir_norm = direction if direction in ("outbound", "inbound", "both") else "outbound"
+    trav = graph_repo.traverse_dependencies(
+        tenant_id=tenant_id,
+        project_id=project_id,
+        graph_version_id=snapshot_id,
+        entity_id=root["entity_id"],
+        direction=dir_norm,
+        relationship_types=list(_FLOW_REL_PRIORITY.keys()),
+        max_depth=min(max(max_depth, 1), 5),
+        max_nodes=200,
+        max_edges=400,
+    )
+    node_by_id = {n["entity_id"]: n for n in trav.get("nodes", [])}
+    edge_by_id = {e["relationship_id"]: e for e in trav.get("edges", [])}
+
+    # Build readable chain strings, skipping stdlib/noise Package hubs
+    ranked_paths: list[tuple[int, int, dict[str, Any]]] = []
+    for p in trav.get("paths", []):
+        node_ids = p.get("path_entity_ids", [])
+        rel_ids = p.get("path_relationship_ids", [])
+        if len(node_ids) < 2:
+            continue
+        # Filter out paths passing through stdlib/utility Package hubs like __future__, os, json
+        if any(
+            (node_by_id.get(nid, {}).get("entity_type") == EntityType.PACKAGE.value
+             and node_by_id.get(nid, {}).get("display_name", "").lower() in _NOISE_PACKAGES)
+            for nid in node_ids[1:]
+        ):
+            continue
+        segments: list[str] = [node_by_id[node_ids[0]]["display_name"]] if node_ids[0] in node_by_id else [node_ids[0]]
+        has_inferred = False
+        best_rel_prio = 9
+        for r_id, next_nid in zip(rel_ids, node_ids[1:]):
+            edge = edge_by_id.get(r_id)
+            rel_name = edge["relationship_type"] if edge else p["relationship_type"]
+            best_rel_prio = min(best_rel_prio, _FLOW_REL_PRIORITY.get(rel_name, 9))
+            if edge and edge.get("verification_status") != VerificationStatus.VERIFIED.value:
+                has_inferred = True
+            next_label = node_by_id[next_nid]["display_name"] if next_nid in node_by_id else next_nid
+            segments.append(f"-[{rel_name}]-> {next_label}")
+        chain = " ".join(segments)
+        flow_obj: dict[str, Any] = {
+            "depth": p["depth"],
+            "chain": chain,
+        }
+        if has_inferred:
+            flow_obj["status"] = VerificationStatus.INFERRED.value
+        ranked_paths.append((best_rel_prio, -p["depth"], flow_obj))
+
+    ranked_paths.sort(key=lambda item: (item[0], item[1]))
+    # Keep distinct chains
+    flows: list[dict[str, Any]] = []
+    seen_chains: set[str] = set()
+    for _prio, _neg_d, fobj in ranked_paths:
+        if fobj["chain"] in seen_chains:
+            continue
+        seen_chains.add(fobj["chain"])
+        flows.append(fobj)
+        if len(flows) >= max(max_paths, 1):
+            break
+
+    payload: dict[str, Any] = {
+        "status": "OK",
+        "start": _compact_entity(root),
+        "direction": dir_norm,
+        "flows": flows,
+    }
+    if not flows:
+        payload["coverage_note"] = (
+            "No execution/flow edges recorded from this start node in the active snapshot."
+        )
+    if trav.get("truncated"):
+        payload["truncated"] = True
+    return _trim_to_token_budget(payload, ["flows"], max_tokens)
 
 
 def get_file_outline(
