@@ -1,5 +1,21 @@
 # Shared dev changes since main
 
+## Incremental scans, retention and frontend tracing · 2026-12-28 14:25 UTC
+
+Codex f9507bb on dev 91c33bd against main 709877e, parser-local-1.5.
+
+Restart the API and rescan each repository once to populate file hashes and frontend links. Run scans sequentially. Unchanged nonempty scans reuse the active snapshot and log a completed job. On edits unchanged Python files reuse structural data, chunks and facts while project links are resolved again. Other supported files are reparsed on changed scans. The optional scan-local JSON field `force` bypasses reuse. Job summaries expose phase timings, reuse and snapshot totals. The project overview reports active_snapshot.coverage by repository and path.
+
+Offline maintenance defaults to read-only preview. Back up the database, stop writers and substitute verified tenant and project IDs.
+
+```sh
+python scripts/prune_snapshots.py --db data/ecip_local.db --tenant TENANT_ID --project PROJECT_ID --keep 2
+```
+
+Review candidates before appending `--apply` for permanent deletion. Optional `--vacuum` compacts the entire SQLite file after commit and requires spare disk space. The command preserves active, building and impact-pinned versions, plus two unpinned retained versions by default. It removes selected graph rows, chunks and snapshot records. Shared evidence, Python facts and job logs remain. Changed snapshots still duplicate data.
+
+Both verification runs passed 25 tests with one Starlette warning, frontend build, health, login, scan and Chromium graph navigation. The 23-file sample from 432d8c9 stored 212 unique entities and 487 relationships. Earlier 302 represented emitted rows including duplicate packages. One local run measured 168.18 ms forced, 33.90 ms after a comment edit with 22 files reused, and 3.28 ms unchanged (server timing). Temporary database preview, apply and VACUUM removed three retained snapshots and preserved active graph navigation. No live Eagle-Lens data was changed or benchmarked.
+
 ## Retrieval intelligence (P0/P1 + P2 eval) · 2026-12-28 13:55 UTC
 
 Antigravity implementation `5003327` merged cleanly with Codex `9511dcc` (`parser-local-1.4`, baseline `main` `709877e`):
