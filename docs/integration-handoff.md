@@ -1,5 +1,12 @@
 # Shared integration handoff
 
+## Option A three-service sync · 2026-12-28 09:19 UTC
+
+Antigravity implementation `3d1e33d` (baseline `dev` `0a7b88f`, `codex` `bd98194`, `main` `709877e`) wires React (`:5173`), Java Control Plane (`:8080`), and Python Intelligence API & MCP (`:8000`) via Vite split proxy, shared HMAC token verification (`app/core/security.py`), and `ECIP_CONTROL_PLANE_URL`-gated shadow sync (`app/api/deps.py`, `app/core/config.py`, `scripts/start-local.ps1`). Added Java pipe-delimited token test in `tests/unit/test_core_and_adapters.py`.
+- **Checks:** `pytest -q tests` → **15 passed**; `npm.cmd run build` → **succeeded**; live 3-service sync check passed (Java login + brand-new Java org registration both authorized Python overview & MCP calls immediately).
+- **Overlap / conflicts:** Zero overlap with Codex's parser/call-graph files; `origin/dev` had not moved since `0a7b88f`.
+- **Recommendations for Codex:** Keep `ECIP_TOKEN_SECRET` and Java's `SecurityUtil` payload format aligned when modifying auth. When moving toward Option B (PostgreSQL), Java should remain single writer for control-plane tables and `deps.py` can read directly instead of calling `/api/v1/auth/me` per request. Note that SQLite-only historical projects (e.g., `Eagle-Lens`) aren't in H2 unless re-created/imported via Java.
+
 ## Branch workflow · 2026-12-28 09:09 UTC
 
 Commit da30e1c on dev baseline 5ba8a64 (main 709877e) assigns Codex to codex and Antigravity to antigravity. Sync dev before editing and again before integration. Retest on the assigned branch and fast-forward dev only after validation. Both rule files and document paths checked. No application changes.

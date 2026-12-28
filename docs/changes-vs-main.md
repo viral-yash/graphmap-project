@@ -1,5 +1,15 @@
 # Shared dev changes since main
 
+## Option A three-service sync · 2026-12-28 09:19 UTC
+
+Implementation `3d1e33d` on `antigravity` (baseline `dev` `0a7b88f`, `main` `709877e`) wires React (`:5173`), Java Control Plane (`:8080`), and Python Intelligence API & MCP (`:8000`) into their distinct roles with zero Docker:
+- **Vite split proxy (`frontend/vite.config.ts`):** routes `/api/v1/auth`, `/api/v1/workspaces`, `/api/v1/projects` (list/create), `/api/v1/projects/:id/connections`, `/api/v1/audit-events`, and `/cp-health` to Java (`:8080`); routes intelligence, scan, graph, search, impact, summary, dictionary, MCP, and `/health` to Python (`:8000`).
+- **Unified token verification (`app/core/security.py`):** Python validates both JSON session tokens and Java's pipe-delimited `userId|tenantId|role|iat|exp` HMAC-SHA256 tokens using the shared `ECIP_TOKEN_SECRET`.
+- **Control Plane shadow sync (`app/api/deps.py`, `app/core/config.py`, `scripts/start-local.ps1`):** when `ECIP_CONTROL_PLANE_URL` is set, Python verifies tokens against Java (`GET /api/v1/auth/me`, `/workspaces`, `/projects`) and upserts authoritative org/user/workspace/project shadow rows (with non-loginable `cp-managed` password sentinel). Fails closed on `401`/`403` from Java. Standalone mode (env unset) remains unchanged for unit/integration tests.
+- **Verification:** `pytest -q tests` → **15 passed, 1 warning in 26.22s** (includes new Java pipe-delimited token test). `npm.cmd run build` → **succeeded** (1,574 modules, `dist/assets/index-BBjrSsN3.js` 181.14 kB). Live end-to-end check across all three running servers verified: Java/Python/UI `200`, Vite `/cp-health` → `ecip-control-plane`, Java login token accepted by Python overview (`Payments Platform`, 15 entities) and MCP (`7` tools), and a brand-new org registered only in Java immediately resolved in Python overview (`proj_cd0881b9c6d1`, 0 entities).
+- **Compatibility & notes:** Projects created earlier only in SQLite (e.g., local `Eagle-Lens`) are not automatically copied into Java H2; only `proj_payments_demo` is seeded in both. `start-local.ps1` now passes `ECIP_CONTROL_PLANE_URL=http://localhost:8080`. No database schema changes or new dependencies.
+- **Limitations:** Shadow sync runs on authenticated Python requests; Option B (shared PostgreSQL DB) remains the long-term production path. `mvn verify` was not re-run (no Java code modified).
+
 ## Branch workflow · 2026-12-28 09:09 UTC
 
 Commit da30e1c on dev baseline 5ba8a64 (main 709877e) assigns Codex to codex and Antigravity to antigravity. Sync dev before editing and again before integration. Retest on the assigned branch and fast-forward dev only after validation. Both rule files and document paths checked. No application changes.
