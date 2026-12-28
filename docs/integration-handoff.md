@@ -1,5 +1,12 @@
 # Shared integration handoff
 
+## Cloudflare Quick Tunnel local sharing · 2026-12-28 12:46 UTC
+
+Antigravity commit `6e19dac` (baseline `dev` `04990bc`, `codex` `bd98194`, `main` `709877e`) adds `allowedHosts: ['.trycloudflare.com']` in `frontend/vite.config.ts` and `scripts/share-local.ps1` for free local HTTPS demos/MCP sharing.
+- **Checks:** `pytest -q tests` → **15 passed**; `npm.cmd run build` → **succeeded**.
+- **Overlap / conflicts:** None; `origin/dev` had not moved since `04990bc`.
+- **Open item:** `cloudflared` must be installed by the user with UAC approval (`winget install --id Cloudflare.cloudflared -e`) before running `.\scripts\share-local.ps1`; endpoint policy blocked running a standalone exe from `.tools\`.
+
 ## Option A three-service sync · 2026-12-28 09:19 UTC
 
 Antigravity implementation `3d1e33d` (baseline `dev` `0a7b88f`, `codex` `bd98194`, `main` `709877e`) wires React (`:5173`), Java Control Plane (`:8080`), and Python Intelligence API & MCP (`:8000`) via Vite split proxy, shared HMAC token verification (`app/core/security.py`), and `ECIP_CONTROL_PLANE_URL`-gated shadow sync (`app/api/deps.py`, `app/core/config.py`, `scripts/start-local.ps1`). Added Java pipe-delimited token test in `tests/unit/test_core_and_adapters.py`.

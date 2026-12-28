@@ -1,5 +1,13 @@
 # Shared dev changes since main
 
+## Cloudflare Quick Tunnel local sharing · 2026-12-28 12:46 UTC
+
+Implementation `6e19dac` on `antigravity` (baseline `dev` `04990bc`, `main` `709877e`) adds zero-cost HTTPS sharing support for the local ECIP stack:
+- **`frontend/vite.config.ts`:** Adds `allowedHosts: ['.trycloudflare.com']` under `server` so Vite 6 accepts Cloudflare Quick Tunnel Host headers without opening arbitrary hosts.
+- **`scripts/share-local.ps1`:** Helper script checking `.tools\cloudflared.exe`, `PATH`, and `C:\Program Files (x86)\cloudflared\cloudflared.exe` before launching `cloudflared tunnel --url http://localhost:5173`.
+- **Verification:** `pytest -q tests` → **15 passed, 1 warning in 8.54s**. `npm.cmd run build` → **succeeded** (1,574 modules, `dist/assets/index-BBjrSsN3.js` 181.14 kB, 4.20s).
+- **Limitations:** Installing `cloudflared` via `winget` requires accepting the Windows UAC prompt (cancelled `1602`), and running an unsigned standalone `.tools\cloudflared.exe` was blocked by endpoint policy (`Access is denied`, binary removed). End-to-end live tunnel traffic was not tested. No DB schema, backend, or API changes.
+
 ## Option A three-service sync · 2026-12-28 09:19 UTC
 
 Implementation `3d1e33d` on `antigravity` (baseline `dev` `0a7b88f`, `main` `709877e`) wires React (`:5173`), Java Control Plane (`:8080`), and Python Intelligence API & MCP (`:8000`) into their distinct roles with zero Docker:
