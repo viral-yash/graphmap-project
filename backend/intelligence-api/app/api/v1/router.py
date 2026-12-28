@@ -4,17 +4,18 @@ change-impact analysis, evidence, ingestion jobs, audit, and MCP token managemen
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import uuid
+from itertools import chain
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from pydantic import BaseModel, Field
 
 from app.api.deps import get_current_access_context, require_project_access
-from app.core.config import MAX_SCAN_FILES, PARSER_BUNDLE_VERSION
+from app.core.config import PARSER_BUNDLE_VERSION
 from app.core.security import (
     create_access_token,
     generate_mcp_token,
@@ -22,10 +23,10 @@ from app.core.security import (
     verify_password,
 )
 from app.db.database import connect_db
-from app.parsers.frontend_links import frontend_links
+from app.parsers.frontend_links import frontend_links, frontend_http
+from app.services import scan_cache
 from app.parsers.python_calls import PythonCalls
 from app.parsers.code_parser import (
-    SUPPORTED_EXTENSIONS,
     parse_document_content,
     parse_generic_code_or_text,
     parse_python_file,
@@ -86,6 +87,7 @@ class CreateConnectorRequest(BaseModel):
 class ScanLocalRepoRequest(BaseModel):
     full_name: str
     local_path: str
+    force: bool = False
     default_branch: str = "main"
 
 
@@ -296,6 +298,8 @@ def project_overview(project_id: str, ctx: AccessContext = Depends(get_current_a
         if snapshot_id:
             snap_row = conn.execute("SELECT * FROM graph_snapshots WHERE id=? AND tenant_id=?", (snapshot_id, ctx.tenant_id)).fetchone()
             snap = dict(snap_row) if snap_row else None
+            if snap:
+                snap["coverage"] = scan_cache.coverage(conn, (ctx.tenant_id, project_id, snapshot_id))
 
     by_type, statuses, _, stale = snapshot_stats(ctx.tenant_id, project_id, snapshot_id)
     verified = statuses.get("VERIFIED", 0) + statuses.get("HUMAN_CONFIRMED", 0)
@@ -389,20 +393,44 @@ def scan_local_repository(
     if not target.exists() or not target.is_dir():
         raise HTTPException(status_code=400, detail={"code": "INVALID_PATH", "message": f"Directory not found: {req.local_path}"})
 
+    started = perf_counter()
+    warnings = []
+    sources, unsupported_files = scan_cache.inventory(target, warnings)
+    package = target.name if "__init__.py" in sources and target.name.isidentifier() else None
+    loaded = perf_counter()
     now = utc_now_iso()
     repo_id = f"repo_{uuid.uuid4().hex[:10]}"
     job_id = f"job_{uuid.uuid4().hex[:12]}"
     snap_id = f"snap_{uuid.uuid4().hex[:12]}"
-    commit_sha = hashlib.sha256(f"{target}:{now}".encode("utf-8")).hexdigest()[:8]
+    commit_sha = uuid.uuid4().hex[:16]
     prev_snap_id = get_active_snapshot_id(ctx.tenant_id, project_id)
 
     with connect_db() as conn:
         prior = conn.execute(
-            "SELECT id FROM repositories WHERE tenant_id=? AND project_id=? AND full_name=?",
+            "SELECT id,local_path,default_branch FROM repositories WHERE tenant_id=? AND project_id=? AND full_name=?",
             (ctx.tenant_id, project_id, req.full_name),
         ).fetchone()
         if prior:
             repo_id = prior["id"]
+        previous_scope = (ctx.tenant_id, project_id, prev_snap_id)
+        previous = scan_cache.previous_files(conn, previous_scope, repo_id)
+        hits = scan_cache.reusable(previous, sources, package) if not req.force else set()
+        if (prior and prior["local_path"] == str(target) and prior["default_branch"] == req.default_branch
+                and hits and hits == previous.keys() == sources.keys() and not warnings):
+            summary = {"files_scanned": len(hits), "files_with_chunks": len(hits),
+                       "unsupported_files": unsupported_files, "files_reused": len(hits),
+                       "new_entities": 0, "new_relationships": 0, "new_chunks": 0,
+                       "unchanged": True, "warnings": [],
+                       "timing_ms": {"total": round((perf_counter() - started) * 1000, 2)}}
+            conn.execute("""INSERT INTO ingestion_jobs
+                (id,tenant_id,project_id,source_resource_id,job_type,idempotency_key,status,
+                 progress,started_at,created_at,completed_at,summary_json)
+                VALUES (?,?,?,?,'local_repo_scan',?,'COMPLETED',100,?,?,?,?)""",
+                (job_id, ctx.tenant_id, project_id, repo_id, job_id, now, now, now, json.dumps(summary)))
+            conn.commit()
+            record_audit(ctx.tenant_id, ctx.principal_id, "repo.scanned_local", "repository", repo_id, summary)
+            return {"job_id": job_id, "snapshot_id": prev_snap_id, "status": "COMPLETED", "summary": summary}
+        reuse = {p for p in hits if sources[p][0] == "python"}
         max_ver = conn.execute(
             "SELECT COALESCE(MAX(version_no), 0) AS v FROM graph_snapshots WHERE tenant_id=? AND project_id=?",
             (ctx.tenant_id, project_id),
@@ -426,6 +454,7 @@ def scan_local_repository(
     # Replace this source and rebuild project-wide links in the new snapshot only.
     if prev_snap_id:
         with connect_db() as conn:
+            scan_cache.stage_reuse(conn, previous_scope, repo_id, reuse)
             # Older rescans generated new source IDs despite upserting the same repository.
             conn.execute("CREATE TEMP TABLE replaced_sources (id TEXT PRIMARY KEY)")
             conn.execute("INSERT INTO replaced_sources VALUES (?)", (repo_id,))
@@ -450,8 +479,8 @@ def scan_local_repository(
                           source_version, freshness_state, parser_version,
                           attributes_json, created_at
                    FROM graph_entities
-                   WHERE tenant_id=? AND project_id=? AND graph_version_id=? AND NOT EXISTS (SELECT 1 FROM replaced_sources WHERE id=source_resource_id)""",
-                (snap_id, snap_id, ctx.tenant_id, project_id, prev_snap_id),
+                   WHERE tenant_id=? AND project_id=? AND graph_version_id=? AND (source_resource_id IS NULL OR source_resource_id NOT IN replaced_sources OR (source_resource_id=? AND entity_id IN keep_ids))""",
+                (snap_id, snap_id, ctx.tenant_id, project_id, prev_snap_id, repo_id),
             )
             conn.execute(
                 """INSERT OR IGNORE INTO graph_relationships (
@@ -467,8 +496,8 @@ def scan_local_repository(
                           extractor_name, extractor_version, source_version,
                           observed_at, last_verified_at, confidence
                    FROM graph_relationships
-                   WHERE extractor_name IS NOT 'python-linker' AND tenant_id=? AND project_id=? AND graph_version_id=? AND NOT EXISTS (SELECT 1 FROM replaced_sources WHERE id=source_resource_id)""",
-                (snap_id, ctx.tenant_id, project_id, prev_snap_id),
+                   WHERE extractor_name IS NOT 'python-linker' AND extractor_name IS NOT 'frontend-http' AND tenant_id=? AND project_id=? AND graph_version_id=? AND (source_resource_id IS NULL OR source_resource_id NOT IN replaced_sources OR (source_resource_id=? AND (extractor_name='python-ast' AND source_entity_id IN keep_ids)))""",
+                (snap_id, ctx.tenant_id, project_id, prev_snap_id, repo_id),
             )
             conn.execute(
                 """INSERT OR REPLACE INTO vector_chunks (
@@ -483,15 +512,12 @@ def scan_local_repository(
                           language, chunk_type, line_start, line_end,
                           source_version, evidence_id, text, metadata_json
                    FROM vector_chunks
-                   WHERE tenant_id=? AND project_id=? AND graph_version_id=? AND NOT EXISTS (SELECT 1 FROM replaced_sources WHERE id=source_resource_id)""",
-                (snap_id, snap_id, ctx.tenant_id, project_id, prev_snap_id),
+                   WHERE tenant_id=? AND project_id=? AND graph_version_id=? AND (source_resource_id IS NULL OR source_resource_id NOT IN replaced_sources OR (source_resource_id=? AND file_path IN keep_paths))""",
+                (snap_id, snap_id, ctx.tenant_id, project_id, prev_snap_id, repo_id),
             )
 
-    # Parse ALL supported files (skip node_modules, .git, .venv, dist, __pycache__)
-    ignored_dirs = {".git", "node_modules", ".venv", "venv", "dist", "__pycache__", "target", ".pytest_cache", "cdk.out"}
-    files_scanned = 0
-    unsupported_files = 0
-    warnings: list[str] = []
+    copied = perf_counter()
+    files_scanned = len(sources)
     batch_entities: list[tuple] = []
     batch_edges: list[tuple] = []
     batch_chunks: list[tuple] = []
@@ -507,30 +533,15 @@ def scan_local_repository(
             edge.get("confidence"),
         ))
 
-    package = target.name if (target / "__init__.py").is_file() and target.name.isidentifier() else None
     calls = PythonCalls(package)
     files = {}
     frontend_sources = {}
-    searchable_files = 0
-    for fpath in target.rglob("*"):
-        if fpath.is_dir():
+    symbols = {}
+    entities = {}
+    searchable_files = len(reuse)
+    for rel, (lang, content, digest) in sources.items():
+        if rel in reuse:
             continue
-        if any(part in ignored_dirs for part in fpath.parts):
-            continue
-        if files_scanned >= MAX_SCAN_FILES:
-            warnings.append(f"Reached local scan cap of {MAX_SCAN_FILES} files.")
-            break
-        ext = fpath.suffix.lower()
-        lang = SUPPORTED_EXTENSIONS.get(ext)
-        if not lang:
-            unsupported_files += 1
-            continue
-        try:
-            content = fpath.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        rel = fpath.relative_to(target).as_posix()
-        files_scanned += 1
         if lang == "python":
             res = parse_python_file(
                 calls=calls,
@@ -543,21 +554,17 @@ def scan_local_repository(
                 repo_id=repo_id, repo_name=req.full_name, rel_path=rel, content=content, language=lang, commit_sha=commit_sha,
             )
 
+        if not res.get("warning"):
+            res["entities"][0]["attributes"].update(scan_hash=digest, package_root=package)
         files[rel] = (res["entities"][0], res["evidence"][0]["evidence_id"])
         if lang in ("typescript", "javascript"):
             frontend_sources[rel] = content
+            for symbol in res["entities"][1:]:
+                symbols[rel, symbol["display_name"]] = symbol
         searchable_files += bool(res["chunks"])
         if res.get("warning"):
             warnings.append(res["warning"])
-        for ent in res["entities"]:
-            key = f"{ent['tenant_id']}::{ent['project_id']}::{ent['graph_version_id']}::{ent['entity_id']}"
-            batch_entities.append((
-                key, ent["tenant_id"], ent["project_id"], ent["graph_version_id"],
-                ent["entity_id"], ent["canonical_key"], ent["entity_type"], ent["display_name"],
-                ent["source_system"], ent.get("source_resource_id"), ent.get("source_external_id"),
-                ent.get("source_version"), ent.get("freshness_state", "current"), ent.get("parser_version"),
-                json.dumps(ent.get("attributes", {})), ent["created_at"],
-            ))
+        entities.update((item["entity_id"], item) for item in res["entities"])
         for edge in res["relationships"]:
             add_edge(edge)
         for chk in res["chunks"]:
@@ -577,8 +584,18 @@ def scan_local_repository(
             ))
 
 
-    for edge in frontend_links(frontend_sources, files, warnings):
+    for edge in frontend_links(frontend_sources, files, symbols, warnings):
         add_edge(edge)
+    for ent in entities.values():
+        key = f"{ent['tenant_id']}::{ent['project_id']}::{ent['graph_version_id']}::{ent['entity_id']}"
+        batch_entities.append((
+            key, ent["tenant_id"], ent["project_id"], ent["graph_version_id"],
+            ent["entity_id"], ent["canonical_key"], ent["entity_type"], ent["display_name"],
+            ent["source_system"], ent.get("source_resource_id"), ent.get("source_external_id"),
+            ent.get("source_version"), ent.get("freshness_state", "current"), ent.get("parser_version"),
+            json.dumps(ent.get("attributes", {})), ent["created_at"],
+        ))
+    parsed = perf_counter()
     new_entities = len(batch_entities)
     new_chunks = len(batch_chunks)
 
@@ -606,11 +623,13 @@ def scan_local_repository(
                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
         conn.executemany(insert_edges, batch_edges)
         batch_edges.clear()
-        for edge in calls.resolve(conn, scope, commit_sha, now):
+        linking = perf_counter()
+        for edge in chain(calls.resolve(conn, scope, commit_sha, now), frontend_http(conn, scope)):
             add_edge(edge)
             if edge["source_resource_id"] == repo_id:
                 new_edges += 1
         conn.executemany(insert_edges, batch_edges)
+        linked = perf_counter()
         if batch_chunks:
             conn.executemany(
                 """INSERT OR REPLACE INTO vector_chunks (
@@ -646,7 +665,7 @@ def scan_local_repository(
                (id, tenant_id, project_id, provider_repo_id, full_name, default_branch, last_commit_sha, selected, status, local_path, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'indexed', ?, ?)
                ON CONFLICT(tenant_id, project_id, full_name) DO UPDATE SET
-               last_commit_sha=excluded.last_commit_sha, local_path=excluded.local_path, status='indexed'""",
+               default_branch=excluded.default_branch, last_commit_sha=excluded.last_commit_sha, local_path=excluded.local_path, status='indexed'""",
             (repo_id, ctx.tenant_id, project_id, repo_id, req.full_name, req.default_branch, commit_sha, str(target), now),
         )
         if prev_snap_id:
@@ -663,7 +682,16 @@ def scan_local_repository(
                ON CONFLICT(project_id) DO UPDATE SET active_graph_snapshot_id=excluded.active_graph_snapshot_id, updated_at=excluded.updated_at""",
             (project_id, ctx.tenant_id, snap_id, done_at),
         )
+        finished = perf_counter()
         summary = {
+            "snapshot_entities": total_entities,
+            "snapshot_relationships": total_edges,
+            "files_reused": len(reuse),
+            "unchanged": False,
+            "timing_ms": {key: round((end - start) * 1000, 2) for key, start, end in (
+                ("inventory", started, loaded), ("copy", loaded, copied), ("parse", copied, parsed),
+                ("link", linking, linked), ("write", parsed, linking), ("finalize", linked, finished),
+                ("total", started, finished))},
             "files_scanned": files_scanned,
             "files_with_chunks": searchable_files,
             "unsupported_files": unsupported_files,
