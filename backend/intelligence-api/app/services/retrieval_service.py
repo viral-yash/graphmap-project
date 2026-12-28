@@ -17,9 +17,113 @@ from app.core.config import DEFAULT_MAX_DEPTH, IMPACT_MAX_DEPTH, MAX_GRAPH_EDGES
 from app.db.database import connect_db
 from app.services.flow import trace_flow
 from app.services.stores import get_active_snapshot_id, graph_repo, vector_repo
+from libs.adapters.vector.embeddings import reciprocal_rank_fusion
 from libs.adapters.vector.repository import is_test_path, query_asks_for_tests
 from libs.contracts.models import utc_now_iso
 from libs.ontology.schema import EntityType, ImpactCategory, VerificationStatus
+
+_RETRIEVAL_MODES: dict[str, dict[str, Any]] = {
+    "discovery": {
+        "max_files": 60,
+        "max_tokens": 1500,
+        "include_impacts": False,
+        "include_callers": False,
+        "include_flow": False,
+        "include_snippets": False,
+        "expand_deps": False,
+    },
+    "balanced": {
+        "max_files": 20,
+        "max_tokens": 2500,
+        "include_impacts": True,
+        "include_callers": False,
+        "include_flow": False,
+        "include_snippets": False,
+        "expand_deps": False,
+    },
+    "deep": {
+        "max_files": 30,
+        "max_tokens": 5000,
+        "include_impacts": True,
+        "include_callers": True,
+        "include_flow": True,
+        "include_snippets": True,
+        "expand_deps": True,
+    },
+}
+
+_DOMAIN_EXPANSIONS: dict[str, list[str]] = {
+    "manageengine": ["manage_engine", "servicedesk", "sdp_client"],
+    "manage_engine": ["manageengine", "servicedesk", "sdp_client"],
+    "servicedesk": ["service_desk", "sdp_client", "manageengine"],
+    "sdp": ["sdp_client", "servicedesk", "webhook_sdp"],
+    "sdp_client": ["sdpclient", "servicedesk", "manageengine"],
+    "ticket": ["remediation_ticket", "ticket_services", "webhook_sdp"],
+    "tickets": ["remediation_ticket", "ticket_services", "ticket"],
+    "oauth": ["token", "auth", "authorization"],
+    "webhook": ["webhook_sdp", "callback", "hook"],
+    "config": ["settings", "env", "configuration"],
+    "timeout": ["retry", "backoff", "client"],
+    "error": ["exception", "fallback", "status"],
+}
+
+
+def expand_query_terms(query: str, *, max_extra_queries: int = 3) -> list[str]:
+    """Generate deterministic multi-term query variants for higher recall."""
+    q_clean = (query or "").strip()
+    if not q_clean:
+        return []
+    tokens = _extract_nl_tokens(q_clean)
+    extra_terms: list[str] = []
+    for tok in tokens:
+        # Compound identifier splits / joins
+        if "_" in tok:
+            joined = tok.replace("_", "")
+            if len(joined) >= 4:
+                extra_terms.append(joined)
+        for syn in _DOMAIN_EXPANSIONS.get(tok, []):
+            if syn not in tokens and syn not in extra_terms:
+                extra_terms.append(syn)
+    # Build up to max_extra_queries compact secondary queries
+    variants: list[str] = []
+    unique_extra = list(dict.fromkeys(extra_terms))
+    for i in range(0, min(len(unique_extra), max_extra_queries * 2), 2):
+        chunk = unique_extra[i:i + 2]
+        if chunk:
+            variants.append(" ".join(chunk))
+        if len(variants) >= max_extra_queries:
+            break
+    return variants
+
+
+def _detect_coverage_gaps(
+    *,
+    tenant_id: str,
+    project_id: str,
+    snapshot_id: str,
+    truncated: bool,
+    include_tests: bool,
+    expanded_variants: list[str],
+    base_gaps: Optional[list[str]] = None,
+) -> list[str]:
+    gaps = list(base_gaps or [])
+    if truncated:
+        gaps.append("Results truncated by limit or max_tokens budget; narrow with path_prefix or raise max_tokens.")
+    if not include_tests:
+        gaps.append("Test files excluded (include_tests=False).")
+    with connect_db() as conn:
+        calls_cnt = int(conn.execute(
+            """SELECT COUNT(*) FROM graph_relationships
+               WHERE tenant_id=? AND project_id=? AND graph_version_id=?
+                 AND relationship_type IN ('CALLS','HTTP_CALLS','INSTANTIATES')""",
+            (tenant_id, project_id, snapshot_id),
+        ).fetchone()[0])
+    if calls_cnt == 0:
+        gaps.append("Snapshot has no CALLS/HTTP_CALLS/INSTANTIATES edges; rescan repository for call-graph coverage.")
+    gaps.append("Retrieval uses lexical/TF-IDF + graph fusion (dense semantic embeddings not enabled in local mode).")
+    if expanded_variants:
+        gaps.append(f"Query expanded with: {', '.join(expanded_variants)}.")
+    return gaps
 
 _NL_STOPWORDS = frozenset({
     "the", "and", "for", "with", "that", "this", "from", "into", "about", "what",
@@ -127,7 +231,33 @@ def resolve_entities(
             return False
         return bool(re.search(r"(?<![a-z0-9_])" + re.escape(needle) + r"(?![a-z0-9_])", haystack))
 
-    all_ents = graph_repo.list_entities(tenant_id, project_id, snapshot_id, limit=50000)
+    # Fast SQL candidate pre-filter avoids loading 22K+ entities into Python per call
+    sql_terms = list(dict.fromkeys([t for t in nl_tokens if len(t) >= 3]))[:10]
+    if q_lower and len(q_lower) <= 80 and "." in q_lower:
+        sql_terms.insert(0, q_lower.rsplit(".", 1)[-1])
+        sql_terms.insert(0, q_lower.rsplit("/", 1)[-1])
+    sql_terms = list(dict.fromkeys(sql_terms))[:12]
+
+    if sql_terms:
+        where_parts = []
+        params: list[Any] = [tenant_id, project_id, snapshot_id]
+        for term in sql_terms:
+            like = f"%{term}%"
+            where_parts.append("LOWER(display_name) LIKE ?")
+            params.append(like)
+        sql = f"""
+            SELECT * FROM graph_entities
+            WHERE tenant_id=? AND project_id=? AND graph_version_id=?
+              AND ({' OR '.join(where_parts)})
+            LIMIT 1500
+        """
+        with connect_db() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        all_ents = [graph_repo._row_to_entity(r) for r in rows]
+        if not all_ents:
+            all_ents = graph_repo.list_entities(tenant_id, project_id, snapshot_id, limit=5000)
+    else:
+        all_ents = graph_repo.list_entities(tenant_id, project_id, snapshot_id, limit=5000)
     scored: list[tuple[float, int, int, dict[str, Any], str]] = []
 
     for e in all_ents:
@@ -370,9 +500,19 @@ def search_enterprise_context(
     compact: bool = False,
     prefer_impl: bool = True,
     include_tests: bool = True,
+    separate_tests: bool = False,
+    expand_query: bool = True,
+    expand_deps: bool = False,
+    mode: Optional[str] = None,
     max_tokens: Optional[int] = None,
 ) -> dict[str, Any]:
     request_id = str(uuid.uuid4())
+    if mode and mode in _RETRIEVAL_MODES:
+        cfg = _RETRIEVAL_MODES[mode]
+        if max_tokens is None:
+            max_tokens = cfg["max_tokens"]
+        if mode == "deep":
+            expand_deps = True
     snapshot_id = get_active_snapshot_id(tenant_id, project_id)
     if not snapshot_id:
         base_empty: dict[str, Any] = {
@@ -392,11 +532,14 @@ def search_enterprise_context(
             }
         return base_empty
 
-    fetch_limit = min(limit * 3, 200) if (path_prefix or prefer_impl or not include_tests) else limit
+    fetch_limit = min(limit * 3, 200) if (path_prefix or prefer_impl or not include_tests or expand_query) else limit
     wants_tests = query_asks_for_tests(query)
 
-    # 1. Exact / deterministic entity search (prefer implementation over test entities)
-    entities = graph_repo.list_entities(
+    # 1. Exact / NL-resolved entity search (prefer implementation over test entities)
+    entities = resolve_entities(
+        tenant_id, project_id, snapshot_id, query,
+        max_results=fetch_limit, prefer_impl=prefer_impl,
+    ) if (query.strip() and not entity_type) else graph_repo.list_entities(
         tenant_id=tenant_id,
         project_id=project_id,
         graph_version_id=snapshot_id,
@@ -415,8 +558,8 @@ def search_enterprise_context(
         entities.sort(key=lambda e: (1 if _is_test_entity(e) else 0, e["entity_type"], e["display_name"]))
     entities = entities[:limit]
 
-    # 2. Hybrid vector/lexical search over indexed chunks (deduplicated per file + impl-first)
-    chunks = vector_repo.hybrid_search(
+    # 2. Hybrid lexical + multi-term expansion + entity-file RRF fusion
+    primary_chunks = vector_repo.hybrid_search(
         tenant_id=tenant_id,
         project_id=project_id,
         graph_version_id=snapshot_id,
@@ -427,17 +570,62 @@ def search_enterprise_context(
         prefer_impl=prefer_impl,
         include_tests=include_tests,
     )
+    expanded_variants = expand_query_terms(query, max_extra_queries=2) if expand_query else []
+    ranked_lists: list[list[dict[str, Any]]] = [primary_chunks]
+    for variant in expanded_variants:
+        v_chunks = vector_repo.hybrid_search(
+            tenant_id=tenant_id,
+            project_id=project_id,
+            graph_version_id=snapshot_id,
+            query=variant,
+            source_types=source_types,
+            limit=max(20, fetch_limit // 2),
+            dedupe_by_file=dedupe_by_file,
+            prefer_impl=prefer_impl,
+            include_tests=include_tests,
+        )
+        if v_chunks:
+            ranked_lists.append(v_chunks)
+
+    if len(ranked_lists) > 1:
+        chunks = reciprocal_rank_fusion(ranked_lists, id_key="file_path" if dedupe_by_file else "chunk_id", limit=fetch_limit)
+    else:
+        chunks = primary_chunks
+
     if path_prefix:
         chunks = [c for c in chunks if _matches_path_prefix(c.get("file_path"), path_prefix)]
+
+    # Optional 1-hop dependency-aware expansion on top seed entity
+    dep_files: list[str] = []
+    if expand_deps and entities:
+        trav = graph_repo.traverse_dependencies(
+            tenant_id=tenant_id,
+            project_id=project_id,
+            graph_version_id=snapshot_id,
+            entity_id=entities[0]["entity_id"],
+            direction="both",
+            relationship_types=list(_FLOW_REL_PRIORITY.keys()),
+            max_depth=1,
+            max_nodes=40,
+            max_edges=60,
+        )
+        seen_fp = {c.get("file_path") for c in chunks}
+        for n in trav.get("nodes", []):
+            fp = (n.get("attributes") or {}).get("path") or (n["display_name"] if n["entity_type"] == "File" else "")
+            if fp and fp not in seen_fp and _matches_path_prefix(fp, path_prefix):
+                seen_fp.add(fp)
+                dep_files.append(fp)
+
+    raw_chunk_count = len(chunks)
     chunks = chunks[:limit]
 
     # 3. Gather traceable evidence records (omit bulky raw excerpts & DB metadata in compact mode)
     ev_ids = [c["evidence_id"] for c in chunks if c.get("evidence_id")]
     evidence_map = {} if compact else fetch_evidence_map(tenant_id, project_id, ev_ids)
 
-    coverage_gaps: list[str] = []
+    base_gaps: list[str] = []
     if not entities and not chunks:
-        coverage_gaps.append(
+        base_gaps.append(
             f"No indexed entities or chunks matched '{query}' in snapshot {snapshot_id[:8]}."
         )
         status = "INSUFFICIENT_EVIDENCE"
@@ -453,18 +641,36 @@ def search_enterprise_context(
             f"in active snapshot."
         )
 
+    coverage_gaps = _detect_coverage_gaps(
+        tenant_id=tenant_id,
+        project_id=project_id,
+        snapshot_id=snapshot_id,
+        truncated=(raw_chunk_count > limit),
+        include_tests=include_tests,
+        expanded_variants=expanded_variants,
+        base_gaps=base_gaps,
+    )
+
     if compact:
+        compact_chunks = [_compact_chunk(c) for c in chunks]
         compact_result: dict[str, Any] = {
             "status": status,
             "query": query,
             "entities": [_compact_entity(e) for e in entities],
-            "chunks": [_compact_chunk(c) for c in chunks],
         }
+        if separate_tests:
+            compact_result["impl_chunks"] = [cc for cc, raw in zip(compact_chunks, chunks) if not raw.get("is_test")]
+            compact_result["test_chunks"] = [cc for cc, raw in zip(compact_chunks, chunks) if raw.get("is_test")]
+        else:
+            compact_result["chunks"] = compact_chunks
+        if dep_files:
+            compact_result["related_files"] = dep_files[:15]
         if coverage_gaps:
             compact_result["coverage_gaps"] = coverage_gaps
-        return _trim_to_token_budget(compact_result, ["chunks", "entities"], max_tokens)
+        trim_keys = ["impl_chunks", "test_chunks", "entities"] if separate_tests else ["chunks", "entities"]
+        return _trim_to_token_budget(compact_result, trim_keys, max_tokens)
 
-    return {
+    res_full: dict[str, Any] = {
         "request_id": request_id,
         "graph_version_id": snapshot_id,
         "status": status,
@@ -475,6 +681,9 @@ def search_enterprise_context(
         "summary": summary,
         "coverage_gaps": coverage_gaps,
     }
+    if dep_files:
+        res_full["related_files"] = dep_files[:20]
+    return res_full
 
 
 def analyze_change_impact(
@@ -715,35 +924,48 @@ def get_change_context(
     project_id: str,
     query: str,
     path_prefix: Optional[str] = None,
-    max_files: int = 15,
-    include_impacts: bool = True,
-    include_callers: bool = False,
-    include_flow: bool = False,
-    include_snippets: bool = False,
+    mode: str = "balanced",
+    max_files: Optional[int] = None,
+    include_impacts: Optional[bool] = None,
+    include_callers: Optional[bool] = None,
+    include_flow: Optional[bool] = None,
+    include_snippets: Optional[bool] = None,
+    expand_deps: Optional[bool] = None,
+    expand_query: bool = True,
+    separate_tests: bool = True,
     prefer_impl: bool = True,
     include_tests: bool = True,
-    max_tokens: int = 2500,
+    max_tokens: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Single-call, token-budgeted edit planner for AI coding assistants.
+    """Single-call, mode-aware, token-budgeted edit planner for AI assistants.
 
-    Merges NL-resolved entities, deduplicated hybrid search hits (impl ranked
-    above tests by default), optional compact impacts, callers, flow traces,
-    and related tests into one tight payload.
+    Modes: ``discovery`` (wide recall, tight tokens), ``balanced`` (default),
+    ``deep`` (impacts + callers + flows + snippets + 1-hop dep expansion).
     """
+    cfg = _RETRIEVAL_MODES.get(mode, _RETRIEVAL_MODES["balanced"])
+    eff_max_files = max_files if max_files is not None else cfg["max_files"]
+    eff_max_tokens = max_tokens if max_tokens is not None else cfg["max_tokens"]
+    eff_impacts = include_impacts if include_impacts is not None else cfg["include_impacts"]
+    eff_callers = include_callers if include_callers is not None else cfg["include_callers"]
+    eff_flow = include_flow if include_flow is not None else cfg["include_flow"]
+    eff_snippets = include_snippets if include_snippets is not None else cfg["include_snippets"]
+    eff_expand_deps = expand_deps if expand_deps is not None else cfg["expand_deps"]
+
     snapshot_id = get_active_snapshot_id(tenant_id, project_id)
     if not snapshot_id:
         return {
             "status": "INSUFFICIENT_EVIDENCE",
+            "mode": mode,
             "query": query,
             "files": [],
             "impacts": [],
             "tests": [],
         }
 
-    file_cap = min(max(max_files, 1), 60)
-    search_limit = min(file_cap * 3, 120) if (path_prefix or prefer_impl or not include_tests) else file_cap
+    file_cap = min(max(eff_max_files, 1), 80)
+    search_limit = min(file_cap * 3, 150)
 
-    raw_chunks = vector_repo.hybrid_search(
+    primary_chunks = vector_repo.hybrid_search(
         tenant_id=tenant_id,
         project_id=project_id,
         graph_version_id=snapshot_id,
@@ -752,6 +974,26 @@ def get_change_context(
         dedupe_by_file=True,
         prefer_impl=prefer_impl,
         include_tests=include_tests,
+    )
+    expanded_variants = expand_query_terms(query, max_extra_queries=2) if expand_query else []
+    ranked_lists: list[list[dict[str, Any]]] = [primary_chunks]
+    for variant in expanded_variants:
+        vc = vector_repo.hybrid_search(
+            tenant_id=tenant_id,
+            project_id=project_id,
+            graph_version_id=snapshot_id,
+            query=variant,
+            limit=max(20, search_limit // 2),
+            dedupe_by_file=True,
+            prefer_impl=prefer_impl,
+            include_tests=include_tests,
+        )
+        if vc:
+            ranked_lists.append(vc)
+    raw_chunks = (
+        reciprocal_rank_fusion(ranked_lists, id_key="file_path", limit=search_limit)
+        if len(ranked_lists) > 1
+        else primary_chunks
     )
     if path_prefix:
         raw_chunks = [c for c in raw_chunks if _matches_path_prefix(c.get("file_path"), path_prefix)]
@@ -772,21 +1014,31 @@ def get_change_context(
         if label not in bucket and len(bucket) < 6:
             bucket.append(label)
 
-    files: list[dict[str, Any]] = []
+    impl_files: list[dict[str, Any]] = []
+    test_files: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
     test_refs: list[str] = []
 
-    for c in raw_chunks[:file_cap]:
+    def _add_file_entry(entry: dict[str, Any], is_t: bool) -> None:
+        if is_t:
+            if separate_tests:
+                test_files.append(entry)
+            else:
+                entry["test"] = True
+                impl_files.append(entry)
+            if entry["file"] not in test_refs:
+                test_refs.append(entry["file"])
+        else:
+            impl_files.append(entry)
+
+    for c in raw_chunks:
+        if len(impl_files) + len(test_files) >= file_cap:
+            break
         fp = c.get("file_path") or ""
         if not fp or fp in seen_paths:
             continue
         seen_paths.add(fp)
-        entry: dict[str, Any] = {
-            "file": fp,
-            "score": c["score"],
-        }
-        if c.get("is_test"):
-            entry["test"] = True
+        entry: dict[str, Any] = {"file": fp, "score": c.get("rrf_score", c["score"])}
         repo = (c.get("metadata") or {}).get("repository")
         if repo:
             entry["repo"] = repo
@@ -795,28 +1047,44 @@ def get_change_context(
         syms = symbols_by_file.get(fp)
         if syms:
             entry["symbols"] = syms
-        if include_snippets and c.get("excerpt"):
+        if eff_snippets and c.get("excerpt"):
             entry["snippet"] = c["excerpt"][:240]
-        files.append(entry)
-        if is_test_path(fp) and fp not in test_refs:
-            test_refs.append(fp)
+        _add_file_entry(entry, bool(c.get("is_test") or is_test_path(fp)))
 
-    # Also include files that had NL-resolved symbol matches but didn't appear in top chunks
+    # Include files matched by NL-resolved symbols
     for fp, syms in symbols_by_file.items():
-        if len(files) >= file_cap:
+        if len(impl_files) + len(test_files) >= file_cap:
             break
         if fp in seen_paths:
             continue
         seen_paths.add(fp)
-        entry = {"file": fp, "symbols": syms}
-        if is_test_path(fp):
-            entry["test"] = True
-        files.append(entry)
-        if is_test_path(fp) and fp not in test_refs:
-            test_refs.append(fp)
+        _add_file_entry({"file": fp, "symbols": syms}, is_test_path(fp))
+
+    # Optional 1-hop dependency-aware file expansion
+    dep_added = 0
+    if eff_expand_deps and matched_entities:
+        trav = graph_repo.traverse_dependencies(
+            tenant_id=tenant_id,
+            project_id=project_id,
+            graph_version_id=snapshot_id,
+            entity_id=matched_entities[0]["entity_id"],
+            direction="both",
+            relationship_types=list(_FLOW_REL_PRIORITY.keys()),
+            max_depth=1,
+            max_nodes=30,
+            max_edges=50,
+        )
+        for n in trav.get("nodes", []):
+            if len(impl_files) + len(test_files) >= file_cap:
+                break
+            fp = (n.get("attributes") or {}).get("path") or (n["display_name"] if n["entity_type"] == "File" else "")
+            if fp and fp not in seen_paths and _matches_path_prefix(fp, path_prefix):
+                seen_paths.add(fp)
+                _add_file_entry({"file": fp, "via_dep": True}, is_test_path(fp))
+                dep_added += 1
 
     impacts: list[dict[str, Any]] = []
-    if include_impacts:
+    if eff_impacts:
         imp_res = analyze_change_impact(
             tenant_id=tenant_id,
             project_id=project_id,
@@ -831,17 +1099,18 @@ def get_change_context(
             if ref and ref not in test_refs:
                 test_refs.append(ref)
 
-    status = "OK" if (files or impacts) else "INSUFFICIENT_EVIDENCE"
+    status = "OK" if (impl_files or test_files or impacts) else "INSUFFICIENT_EVIDENCE"
     payload: dict[str, Any] = {
         "status": status,
+        "mode": mode,
         "query": query,
-        "files": files,
+        "files": impl_files,
+        "tests": test_files if separate_tests else test_refs[:15],
         "impacts": impacts,
-        "tests": test_refs[:15],
     }
-    trim_keys = ["impacts", "files", "tests"]
+    trim_keys = ["impacts", "tests", "files"]
 
-    if include_callers:
+    if eff_callers:
         callers_res = find_callers(
             tenant_id=tenant_id,
             project_id=project_id,
@@ -853,7 +1122,7 @@ def get_change_context(
             payload["callers"] = callers_res["direct_callers"]
             trim_keys.insert(0, "callers")
 
-    if include_flow:
+    if eff_flow:
         flow_res = trace_execution_flow(
             tenant_id=tenant_id,
             project_id=project_id,
@@ -865,7 +1134,16 @@ def get_change_context(
             payload["flows"] = flow_res["flows"]
             trim_keys.insert(0, "flows")
 
-    return _trim_to_token_budget(payload, trim_keys, max_tokens)
+    payload = _trim_to_token_budget(payload, trim_keys, eff_max_tokens)
+    payload["coverage_gaps"] = _detect_coverage_gaps(
+        tenant_id=tenant_id,
+        project_id=project_id,
+        snapshot_id=snapshot_id,
+        truncated=bool(payload.get("truncated")),
+        include_tests=include_tests,
+        expanded_variants=expanded_variants,
+    )
+    return payload
 
 
 def find_callers(
