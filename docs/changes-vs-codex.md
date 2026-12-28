@@ -1,0 +1,124 @@
+# Antigravity Changes Compared With Codex
+
+## 1. Comparison Information
+- **Last updated:** 2026-12-28 14:25 +05:30
+- **Latest `codex` commit SHA:** `4d4754b6eb519bf1a5b8fdeff38497429f1d6394`
+- **Antigravity implementation commit SHA:** `98a9924db13e717435754f4089e6ada480de205e`
+- **GitHub comparison link:** https://github.com/viral-yash/graphmap-project/compare/codex...antigravity
+
+## 2. Latest Codex Changes Reviewed
+Reviewed all 5 commits ahead of `main` (`709877e`) on `origin/codex`:
+- `7efc7cc` — Preserves Python method scopes using qualified names (`Card.pay`, `Cash.pay`) and indexes plain/aliased Python imports in `backend/intelligence-api/app/parsers/code_parser.py`.
+- `c6a015e` — Adds `backend/intelligence-api/app/parsers/python_calls.py` to infer directed cross-file Python `CALLS` edges within a repository scan (`INFERRED`, confidence `0.8`), wired into `app/api/v1/router.py`, bumps `PARSER_BUNDLE_VERSION` to `parser-local-1.1` in `app/core/config.py`, and adds integration tests in `tests/integration/test_api_local.py`.
+- `b734dbb`, `b0cbdcd`, `4d4754b` — Adds `AGENTS.md` and maintains Codex's two comparison documents (`docs/changes-vs-main.md`, `docs/changes-vs-antigravity.md`).
+
+**Independent code review of `python_calls.py`:**
+- Clean, non-executing AST design; properly excludes nested scopes (`Lambda`, comprehensions, inner defs) from caller bodies and tracks local bindings so shadowed names/parameters don't create false edges.
+- Correctly records `INFERRED` verification status rather than over-claiming `VERIFIED`.
+- Two limitations noted (also partially acknowledged by Codex): (1) call edges reuse caller containment evidence rather than exact call-site line evidence, and (2) `src/` package layouts and instance-method (`self.method()`) resolution are not handled yet.
+
+## 3. Features Available Only in Codex
+- Qualified Python method names (`Class.method`) in entity keys, evidence, and chunks (`code_parser.py`).
+- Plain and aliased Python `import` indexing (`code_parser.py`).
+- Cross-file Python `CALLS` edge inference within a single scan (`python_calls.py`, `router.py`, `PARSER_BUNDLE_VERSION = "parser-local-1.1"`).
+- `AGENTS.md` documenting Codex's GraphMap workflow.
+- Integration tests asserting `checkout -> submit`, `checkout -> charge`, and `submit -> charge` call links.
+
+## 4. Features Available Only in Antigravity
+- Compact entity + chunk projections in `search_enterprise_context(compact=True)`.
+- Compact `get_dependencies(compact=True)` (`compact_dependencies`) deduplicating edges and dropping duplicated full node rows.
+- Compact `analyze_change_impact(compact=True, max_impacts=40, max_tokens=...)` with full DB persistence preserved for the Web UI.
+- Server-side `max_tokens` budget trimmer (`_trim_to_token_budget`) with `truncated: true` flag.
+- `path_prefix`, `entity_type`, `source_types`, and `max_tokens` filters exposed on MCP `search_enterprise_context`.
+- `max_chars` cap on MCP `get_evidence`.
+- Compact JSON serialization (`separators=(",", ":")`) across all `POST /mcp` responses.
+- New MCP tool `get_change_context` (single-call edit planner: ranked files + line ranges + symbols + compact impacts + tests + optional snippets).
+- New MCP tool `get_file_outline` (symbol outline + line ranges + direct links with exact > basename > substring path ranking).
+- `Eagle-Lens` before/after MCP token benchmark recorded in `docs/changes-vs-main.md`.
+
+## 5. Features Implemented in Both Branches
+- None in overlapping functionality. Codex focused on **Phase 1 (Code Intelligence / Parser)**; Antigravity focused on **Phase 4 (AI & Retrieval / MCP Token Optimization)**.
+
+## Feature Comparison Table
+
+| Feature | Main | Codex | Antigravity | Recommendation |
+|---------|------|-------|-------------|----------------|
+| Python qualified method names | No | Yes (`7efc7cc`) | No | Keep Codex |
+| Plain/aliased Python imports | No | Yes (`7efc7cc`) | No | Keep Codex |
+| Cross-file Python `CALLS` edges | No | Yes (`c6a015e`) | No | Keep Codex |
+| `search_enterprise_context` compact entities | No | No | Yes (`98a9924`) | Keep Antigravity |
+| `get_dependencies` compact mode | No | No | Yes (`98a9924`) | Keep Antigravity |
+| `analyze_change_impact` compact mode + `max_tokens` | No | No | Yes (`98a9924`) | Keep Antigravity |
+| `get_change_context` (1-call edit planner) | No | No | Yes (`98a9924`) | Keep Antigravity |
+| `get_file_outline` (symbol + line map) | No | No | Yes (`98a9924`) | Keep Antigravity |
+| Compact MCP JSON serialization | No | No | Yes (`98a9924`) | Keep Antigravity |
+| `path_prefix` / `entity_type` / `source_types` in MCP | No | No | Yes (`98a9924`) | Keep Antigravity |
+
+## File-Level Comparison Table
+
+| File | Codex Changes | Antigravity Changes | Conflict Risk | Recommended Action |
+|------|---------------|----------------------|---------------|--------------------|
+| `backend/intelligence-api/app/parsers/code_parser.py` | Modified (qualified methods, plain imports) | None | None | Take Codex |
+| `backend/intelligence-api/app/parsers/python_calls.py` | Added (cross-file Python `CALLS`) | None | None | Take Codex |
+| `backend/intelligence-api/app/api/v1/router.py` | Modified (wire `PythonCalls` into scan) | None | None | Take Codex |
+| `backend/intelligence-api/app/core/config.py` | Modified (`PARSER_BUNDLE_VERSION` → `1.1`) | None | None | Take Codex |
+| `backend/intelligence-api/app/mcp/server.py` | None | Modified (7 tools, compact defaults, slim JSON) | None | Take Antigravity |
+| `backend/intelligence-api/app/services/retrieval_service.py` | None | Modified (compact helpers, `get_change_context`, `get_file_outline`, `max_tokens`, `path_prefix`) | None | Take Antigravity |
+| `tests/integration/test_api_local.py` | Modified (+55 lines, Python call-graph tests) | Modified (+58/-5 lines, MCP compact & isolation tests) | Low | Keep both test blocks |
+| `AGENTS.md` | Added | None | None | Take Codex |
+| `docs/changes-vs-main.md` | Added/Updated | Added/Updated | Expected (per-branch living doc) | Keep separate per branch until merge |
+| `docs/changes-vs-codex.md` | N/A | Added/Updated | None | Antigravity living doc |
+| `docs/changes-vs-antigravity.md` | Added/Updated | N/A | None | Codex living doc |
+
+## 6. Technical Approach Comparison
+- **Codex** invests in higher-precision static graph extraction (`CALLS` + method scoping), which directly increases the accuracy and completeness of `graph_relationships` after rescan.
+- **Antigravity** invests in low-token MCP consumption (`-57.5%` to `-98.6%` payload reduction + single-call `get_change_context` and `get_file_outline`), ensuring AI assistants can actually leverage that richer graph without blowing up context windows.
+- Together, they are directly synergistic: Codex's new `CALLS` edges will immediately show up in Antigravity's `get_file_outline.links`, `get_dependencies.deps`, and `get_change_context.impacts` with minimal extra token cost.
+
+## 7. Improvements Made Over Codex's Implementation
+- Not applicable (different layers). On the MCP layer, Antigravity eliminates the massive payload bloat (`~134K` tokens for `analyze_change_impact('sdp_client')` and `~95K` tokens for `get_dependencies`) that would otherwise make Codex's newly added `CALLS` edges expensive to consume via MCP.
+
+## 8. Improvements Recommended for Codex
+1. Add exact call-site line evidence (`call.lineno`) for `CALLS` edges in `python_calls.py` instead of reusing caller definition evidence.
+2. Add `src/` layout root detection so imports inside repos like `Eagle-lens` resolve reliably across nested package roots.
+3. Extend `tests/integration/test_api_local.py` (or a dedicated parser test file) with `self.method()` and conditional-rebinding edge cases.
+4. Keep `INFERRED` verification status intact — Antigravity's compact `get_dependencies` preserves `status: "INFERRED"` whenever status is not `VERIFIED`.
+
+## 9. Potential Merge Conflicts
+- **Code conflict risk is very low.** Only `tests/integration/test_api_local.py` was modified by both branches (in different sections of the file — Codex appended a new test function, Antigravity updated the MCP test block inside `test_full_platform_workflow_and_cross_tenant_isolation`).
+- Living branch comparison docs (`docs/changes-vs-main.md`) intentionally differ per branch and should be consolidated only if/when merging into `main`.
+
+## 10. API and Database Compatibility
+- **Database:** Fully compatible. No schema changes on either branch.
+- **REST API:** Fully compatible. Existing endpoints preserve behavior.
+- **MCP:** Antigravity bumps `serverInfo.version` to `1.1.0`, adds 2 read-only tools (`get_change_context`, `get_file_outline`), and defaults `compact=True` (opt out via `"compact": false`).
+
+## 11. Testing Comparison
+- **Codex:** Reported 15 passed tests (`pytest -q tests`) including new cross-file Python call-graph assertions; backend scan gained 21 `CALLS` edges across 23 files.
+- **Antigravity:** Verified **13 passed tests** (`pytest -q tests`), frontend production build (`tsc -b && vite build`), and real `Eagle-Lens` MCP token benchmarks (see Section 2 of `docs/changes-vs-main.md`).
+
+## 12. Performance Comparison
+- Codex improves static graph recall (+21 `CALLS` edges on ECIP backend scan) with no reported runtime regression.
+- Antigravity reduces MCP response tokens on `Eagle-Lens` by **57.5%–98.6%** and collapses multi-call discovery into 1 call (`get_change_context`, ~1,522 tokens).
+
+## 13. Security Concerns
+- Neither branch introduces new security regressions. Both preserve tenant isolation and read-only MCP enforcement (`403 ACCESS_DENIED` explicitly verified on `get_file_outline`).
+- Note: Codex's `python_calls.py` uses `ast.parse` only (no code execution), which is safe for untrusted repositories.
+
+## 14. Recommended Integration Strategy
+(For future approval — no merges performed without user consent.)
+1. Merge `codex` into `main` first (or merge both onto an integration branch): take `code_parser.py`, `python_calls.py`, `router.py`, `config.py`, `AGENTS.md`, and Codex's new test function in `tests/integration/test_api_local.py`.
+2. Merge `antigravity`: take `mcp/server.py`, `retrieval_service.py`, and Antigravity's MCP assertions in `tests/integration/test_api_local.py`.
+3. Re-run `pytest -q tests`, rescan `Eagle-Lens`, and re-run the MCP token benchmark to confirm Codex's new `CALLS` edges surface cleanly inside `get_file_outline` and `get_change_context`.
+
+## 15. Pending Tasks for Both Agents
+- **Codex:** Call-site line evidence, `src/` layout resolution, nested/instance method tests, and Java/JS/TS cross-file `IMPORTS`/`CALLS` extraction.
+- **Antigravity:** Optional `get_symbol_snippet` MCP tool (fetch exact lines on demand), re-benchmark after Codex's `CALLS` merge, and semantic vector embeddings (Qdrant).
+
+## 16. Handoff Notes for Codex
+- When adding new relationship types or `CALLS` edges, `get_file_outline` in `retrieval_service.py` automatically surfaces every non-`CONTAINS` edge touching the file's symbols, and `compact_dependencies` automatically preserves `status` for any non-`VERIFIED` edge (including `INFERRED`).
+- Keep `attributes["path"]` and `attributes["line_start"]` / `attributes["line_end"]` populated on symbol entities — `get_change_context` and `get_file_outline` rely on those fields for line-accurate, low-token outputs.
+- Note that `tests/integration/test_api_local.py` has non-overlapping edits on both branches; check lines 265–340 carefully when reconciling.
+
+## 17. Implementation History
+- **2026-12-28 (`98a9924`):** Initial comparison created after Antigravity implemented MCP token optimizations and Codex pushed `7efc7cc`–`4d4754b`.
