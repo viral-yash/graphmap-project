@@ -1,5 +1,13 @@
 # Shared integration handoff
 
+## Retrieval intelligence (P0/P1 + P2 eval) · 2026-12-28 13:55 UTC
+
+Antigravity implementation `5003327` merged cleanly with Codex `9511dcc` (`parser-local-1.4`, zero conflicts; `main` `709877e`):
+- Added query expansion, RRF fusion across expanded queries, `discovery`/`balanced`/`deep` retrieval modes, `separate_tests`, 1-hop `expand_deps`, explicit `_detect_coverage_gaps()`, SQL pre-filter inside `resolve_entities()` (**18.2× faster: 76.08s → 4.19s**), and `scripts/eval-retrieval.py`.
+- **Combined checks:** `pytest -q tests` → **23 passed, 1 warning in 23.67s**; `npm.cmd run build` → **succeeded** (1,575 modules, 3.64s).
+- **Overlap / conflicts:** Zero file conflicts with Codex's `9511dcc` (`parser-local-1.4`).
+- **Recommendations for Codex:** Re-run `python scripts/eval-retrieval.py` after rescanning `Eagle-Lens` on `parser-local-1.4` to measure recall lift from full Python files and local frontend import/test links.
+
 ## Index coverage and frontend imports · 2026-12-28 13:47 UTC
 
 Codex 047a9bd on dev 05d5ccb against main 709877e, parser-local-1.4.

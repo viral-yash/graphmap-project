@@ -1,5 +1,22 @@
 # Shared dev changes since main
 
+## Retrieval intelligence (P0/P1 + P2 eval) · 2026-12-28 13:55 UTC
+
+Antigravity implementation `5003327` merged cleanly with Codex `9511dcc` (`parser-local-1.4`, baseline `main` `709877e`):
+- **P0 — Multi-term query expansion (`expand_query_terms`):** Deterministic compound/CamelCase/snake_case variants + lightweight domain expansions fused into `search_enterprise_context` and `get_change_context`.
+- **P0 — Hybrid ranking & RRF fusion:** Uses `reciprocal_rank_fusion()` to combine lexical/TF-IDF results across primary + expanded queries.
+- **P0 — Retrieval modes & adaptive token budgets:** Added `mode: "discovery" | "balanced" | "deep"` (defaults `1500` / `2500` / `5000` tokens, explicit `max_tokens` overrides).
+- **P0 — Separate test & implementation retrieval:** Added `separate_tests` returning `impl_chunks`/`test_chunks` (in `search_enterprise_context`) and `files`/`tests` (in `get_change_context`, default `True`).
+- **P1 — Dependency-aware result expansion:** Optional 1-hop `traverse_dependencies` expansion (`expand_deps=True`, auto-on in `deep` mode).
+- **P1 — SQL candidate pre-filter in `resolve_entities()`:** Replaced full `50,000`-row entity load with indexed SQL `LIKE` pre-filtering — **5-query `Eagle-Lens` latency dropped from `76.08s` → `4.19s` (18.2× faster)** while preserving 100% parity (`SDPClient.create_request: 1`, `create_manage_engine_ticket: 3`, others: `0`).
+- **P1 — Coverage gap detection:** `_detect_coverage_gaps()` explicitly reports truncation, excluded tests, missing `CALLS`/`HTTP_CALLS`/`INSTANTIATES` edges, absence of dense embeddings, and expanded query variants.
+- **P2 — Automated retrieval evaluation (`scripts/eval-retrieval.py`):** Reproducible multi-task evaluator on `Eagle-Lens` (`snap_f8e5242d4d7b`):
+  - SDP / ManageEngine -> Jira: **60.4% recall**, **70.0% precision** *(up from 50.0%)*, **7,125 tok** *(down from 11,341)*, **98.25% savings vs. GT**, 11.35s
+  - Tag Recommendation: **39.7% recall**, **19.3% precision**, **5,872 tok**, **98.51% savings vs. GT**, 3.65s
+  - Cost Forecast: **71.0% recall**, **41.2% precision**, **5,325 tok**, **98.18% savings vs. GT**, 2.63s
+- **Verification (combined `5003327` + `9511dcc`):** `pytest -q tests` → **23 passed, 1 warning in 23.67s**. `npm.cmd run build` → **succeeded** (1,575 modules, 3.64s).
+- **Limitations:** Dense semantic embeddings (P1/P2) still await external model/Qdrant setup (pluggable `EmbeddingProvider` + RRF ready). Uncommitted `frontend/vite.config.ts` tunnel preview edit preserved untouched. Rescanning `Eagle-Lens` with `parser-local-1.4` will further improve recall/frontend links.
+
 ## Index coverage and frontend imports · 2026-12-28 13:47 UTC
 
 Codex 047a9bd on dev 05d5ccb against main 709877e, parser-local-1.4.
