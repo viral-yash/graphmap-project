@@ -7,7 +7,7 @@ description: Always-on ECIP (viral-yash/graphmap-project) branch-isolated develo
 
 These rules apply **exclusively** to `viral-yash/graphmap-project` (ECIP — Enterprise Context Intelligence Platform). Do not apply them globally or to any other project.
 
-> **Precedence:** This rule replaces the previous direct-to-`dev` workflow in `.agents/rules/ecip-workflow.md` and supersedes the conflicting direct-to-`dev` branch instructions in repository root `AGENTS.md` (which should remain aligned only when updated for both agents). Verification, tenant isolation, evidence quality, API compatibility, and living-document standards remain in effect.
+Read and follow the aligned repository root `AGENTS.md` together with the 13-step procedure below for every ECIP development task.
 
 ## Branch Responsibilities
 
@@ -35,8 +35,8 @@ These rules apply **exclusively** to `viral-yash/graphmap-project` (ECIP — Ent
    - `docs/integration-handoff.md`
    - Record UTC review time, baseline/implementation revisions, test results, conflicts, limitations, and recommendations for Codex.
 10. **Push** the updated `antigravity` branch (`origin/antigravity`).
-11. **Merge** the tested `antigravity` branch into `dev` and push `dev` (`origin/dev`).
-12. **If `dev` changed concurrently**, fetch, merge `origin/dev` into `antigravity`, resolve conflicts, retest, update docs if needed, and retry pushing `dev`.
+11. **Integrate into `dev`:** Fetch again, confirm `origin/dev` is an ancestor of the tested `antigravity` commit, and fast-forward `dev` with `git push origin HEAD:refs/heads/dev`.
+12. **If `dev` changed concurrently** (or push is rejected), fetch, merge `origin/dev` into `antigravity`, resolve conflicts, retest, update docs if needed, push `antigravity`, and retry `dev`.
 13. **Verify remote branches** (`git ls-remote --heads origin`) and report commits, test results, conflicts, docs, preview (if started), and confirmation that `main` and `codex` were untouched.
 
 ## Hard Safety Rules

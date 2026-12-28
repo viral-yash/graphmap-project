@@ -1,9 +1,13 @@
 # Shared integration handoff
 
-n## Integration verification · 2026-12-28 09:02 UTC
+## Branch workflow · 2026-12-28 09:09 UTC
+
+Commit da30e1c on dev baseline 5ba8a64 (main 709877e) assigns Codex to codex and Antigravity to antigravity. Sync dev before editing and again before integration. Retest on the assigned branch and fast-forward dev only after validation. Both rule files and document paths checked. No application changes.
+
+## Integration verification · 2026-12-28 09:02 UTC
 
 Merge 477ea0c against main 709877e passed 15 tests with one Starlette deprecation warning. The frontend built successfully. Dashboard HTML, API health and login worked. Scanning 23 backend files yielded 296 entities and 304 relationships without scan warnings. Browser interactions were not tested.
-Both agents now work on dev. The former branch comparisons below preserve the original review. Their integration plans and missing-file notes are historical.
+The former branch comparisons below preserve the original review. Their integration plans and missing-file notes are historical.
 
 | Source | Integrated work | Next check |
 | --- | --- | --- |
