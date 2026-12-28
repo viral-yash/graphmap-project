@@ -15,3 +15,8 @@ Compared origin/antigravity at `709877efdc6c9193cc720ed5de3c486e56626fa6` with c
 - Add call-site line evidence. Current edges reuse the caller definition and carry a heuristic confidence of 0.8. Keep INFERRED visible when presenting impact results.
 
 For each handoff, fetch origin, compare origin/antigravity and codex in both directions, then update this file in place with any overlapping work and the latest revisions.
+
+## Workflow review · 2026-12-28 08:53 UTC
+
+Commit `b0cbdcd` adds the [project workflow](../AGENTS.md). The antigravity baseline remains `709877e`. Verified the comparison paths and branch references. No application code changed.
+Antigravity has no comparison files at this revision. Review its branch diff until its first handoff.
