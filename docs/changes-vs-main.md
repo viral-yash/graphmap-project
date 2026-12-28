@@ -1,20 +1,144 @@
-# Codex changes since main
+# Shared dev changes since main
+
+[Compare main and dev](https://github.com/viral-yash/graphmap-project/compare/main...dev). Baseline main 709877e. Dev combines Codex 4d4754b and Antigravity 828f1aa. Rescan existing projects for Python call edges. MCP clients requiring full dependency and impact responses should pass `compact: false`.
+
+## Original branch reports
+
+The following results and instructions describe the branches before integration. Use AGENTS.md for the current workflow.
+
+## Codex changes since main
 
 Compared origin/main at `709877efdc6c9193cc720ed5de3c486e56626fa6` with codex implementation `c6a015e`. [Review the current diff](https://github.com/viral-yash/graphmap-project/compare/main...codex).
 
-## What changes for users
+### What changes for users
 
 - `7efc7cc` indexes plain and aliased Python imports once per module per file. Qualified names distinguish methods such as Card.pay and Cash.pay. Saved references to the old method IDs may need updating.
 - `c6a015e` adds directed CALLS links from functions and methods to top-level Python functions within a repository scan. Repeated calls produce one link per pair. The scanner records caller evidence and labels links INFERRED. Graph traversal can now reach additional candidates for impact review.
 
 Restart the backend and rescan existing repositories. Historical snapshots retain the previous parser output. Use the Python package parent as the scan root for absolute imports.
 
-## Verification
+### Verification
 
 Run `python -m pytest -q tests` from the repository root with backend requirements installed. All 15 tests passed. Scanning backend/intelligence-api/app with both parsers on the same 23 files yielded 263 relationships before and 284 after. The 21 additional links are static predictions. Dynamic dispatch, cross-repository calls and runtime behavior remain unverified.
 
 Refresh this file in place after fetching origin/main and reviewing the changes against codex. Record the new baseline and implementation revisions.
 
-## Workflow review · 2026-12-28 08:53 UTC
+### Workflow review · 2026-12-28 08:53 UTC
 
 Commit `b0cbdcd` adds the [project workflow](../AGENTS.md). The main baseline remains `709877e`. Verified the comparison paths and branch references. No application code changed.
+
+## Antigravity Changes Compared With Main
+
+### 1. Comparison Information
+- **Last updated:** 2026-12-28 14:25 +05:30
+- **Latest `main` commit SHA:** `709877efdc6c9193cc720ed5de3c486e56626fa6`
+- **Antigravity implementation commit SHA:** `98a9924db13e717435754f4089e6ada480de205e`
+- **GitHub comparison link:** https://github.com/viral-yash/graphmap-project/compare/main...antigravity
+
+### 2. Executive Summary
+This iteration optimizes the ECIP **MCP Server** (`backend/intelligence-api/app/mcp/server.py`) and **retrieval layer** (`backend/intelligence-api/app/services/retrieval_service.py`) so AI coding assistants spend dramatically fewer tokens when analyzing and editing large codebases (benchmarked on the real `Eagle-Lens` snapshot `proj_3c1fa5e98ef3`).
+
+Key outcomes (measured on `Eagle-Lens`, `1 token ≈ 4 bytes`):
+- `search_enterprise_context('sdp_client', limit=25)`: **26,723 → 8,013 bytes** (**-70.0% tokens**, ~6,680 → ~2,003).
+- `search_enterprise_context('sdp_client', limit=120)`: **63,205 → 26,867 bytes** (**-57.5% tokens**, ~15,801 → ~6,716).
+- `analyze_change_impact('sdp_client')`: **536,573 → 7,291 bytes** at default MCP `max_impacts=40` (**-98.6% tokens**, ~134,143 → ~1,822); full 323 impacts compacted to **72,975 bytes** (**-86.4%**).
+- `get_dependencies(sdp_client.py, depth=3)`: **378,540 → 8,352 bytes** (**-97.8% tokens**, ~94,635 → ~2,088).
+- New single-call `get_change_context('sdp_client')`: returns 15 unique files + 20 compact impacts + 6 related tests in **6,090 bytes (~1,522 tokens)** (vs. ~235K tokens across separate search + impact + deps calls).
+- New `get_file_outline('sdp_client.py')`: returns exact file path, 25 symbols with line ranges, and 2 direct links in **1,884 bytes (~471 tokens)**.
+
+### 3. Features Implemented
+- **Implemented & tested:**
+  - Compact entity projection (`_compact_entity`) in `search_enterprise_context(compact=True)` — strips repeated `tenant_id`, `project_id`, `graph_version_id`, `canonical_key`, `source_*`, `freshness_state`, `parser_version`, `created_at`, and verbose `attributes`.
+  - Compact chunk projection (`_compact_chunk`) with `[line_start, line_end]` arrays and concise keys.
+  - Compact dependency projection (`compact_dependencies`) for MCP `get_dependencies(compact=True)` — deduplicated `{from, rel, to, to_type, status?}` edge list instead of duplicating 200 full node records across `root`, `nodes`, `edges`, and `paths`.
+  - Compact change-impact projection in `analyze_change_impact(compact=True, max_impacts=40, max_tokens=...)` while **still persisting the full analysis result** to `impact_analyses` for the Web UI.
+  - Server-side `max_tokens` budget trimmer (`_trim_to_token_budget`) setting `"truncated": true` whenever results are trimmed.
+  - Scoping filters exposed on MCP `search_enterprise_context`: `entity_type`, `source_types`, `path_prefix`, `max_tokens`.
+  - Optional `max_chars` cap (default `500`) on MCP `get_evidence`.
+  - Slim JSON serialization (`_compact_json` with `separators=(",", ":")`) on all `POST /mcp` responses.
+  - **New MCP tool `get_change_context`**: single-call edit planner merging deduplicated files, matched symbols, compact impacts, related tests, and optional short snippets (`include_snippets=False` default) within a `max_tokens` budget (default `2500`).
+  - **New MCP tool `get_file_outline`**: returns sorted symbol outline with line ranges and direct non-`CONTAINS` links for a single file, preferring exact path > exact basename > substring match.
+  - MCP `initialize` version bumped from `1.0.0` to `1.1.0`.
+- **Proposed (not yet implemented):**
+  - Cross-file `CALLS` / `IMPORTS` edges for Java, JavaScript, and TypeScript.
+  - Dense semantic embeddings (Qdrant) alongside lexical/TF-IDF retrieval.
+
+### 4. Bugs Identified and Fixed
+1. **Token leak in `search_enterprise_context(compact=True)`:** Previously only `chunks` were compacted while `entities` returned full database rows (~25–41 verbose objects per call). Fixed by compacting both.
+2. **No compact mode on `analyze_change_impact` or `get_dependencies`:** Single MCP calls on `Eagle-Lens` returned ~134K and ~95K tokens respectively. Fixed with compact defaults on MCP while preserving full REST API payloads.
+3. **Substring collision in `get_file_outline`:** Initial implementation matched `tests/test-lambda/test_common_utils/test_sdp_client.py` before `layers/python/python/common_utils/sdp_client.py` for query `'sdp_client.py'`. Fixed by ranking exact path match > basename match > substring match.
+
+### 5. Architecture Changes
+- Centralized compact projection and token-budget helpers in `backend/intelligence-api/app/services/retrieval_service.py` so both MCP and future REST consumers reuse the same authorization-aware service layer.
+- Kept REST API defaults backward compatible (`compact=False` on `analyze_change_impact` and full persistence into `impact_analyses`), while MCP defaults to `compact=True`.
+- Preserved strict read-only MCP design and `require_project_access(ctx, project_id)` on all 7 tools.
+
+### 6. Files Added, Modified and Removed
+- **Modified:**
+  - `backend/intelligence-api/app/mcp/server.py`
+  - `backend/intelligence-api/app/services/retrieval_service.py`
+  - `tests/integration/test_api_local.py`
+- **Added (docs):**
+  - `docs/changes-vs-main.md`
+  - `docs/changes-vs-codex.md`
+- **Removed:** None.
+
+### 7. Database and Schema Changes
+- None. All changes operate on existing `graph_entities`, `graph_relationships`, `vector_chunks`, `source_evidence`, and `impact_analyses` tables.
+
+### 8. API Changes
+- **REST API:** Backward compatible. Existing endpoints unchanged; `search_enterprise_context` and `analyze_change_impact` accept optional `path_prefix`, `compact`, `max_impacts`, and `max_tokens` parameters in the service layer.
+- **MCP (`POST /mcp`, `GET /mcp/tools`):**
+  - Tool count increased from **5 → 7** (`get_change_context`, `get_file_outline` added).
+  - `serverInfo.version` bumped `1.0.0 → 1.1.0`.
+  - Responses serialized with compact JSON (`separators=(",", ":")`).
+  - Existing tool names and required parameters preserved.
+
+### 9. Frontend Changes
+- None in this iteration. Frontend production build (`npm.cmd run build` / `tsc -b && vite build`) verified green.
+
+### 10. Backend Changes
+- See Sections 3–5 above. All MCP tool calls continue to execute through `require_project_access(ctx, project_id)`.
+
+### 11. Dependencies Added or Updated
+- None. Zero new packages added.
+
+### 12. Testing and Validation Results
+- **Automated tests:** `backend\intelligence-api\.venv\Scripts\python.exe -m pytest -q tests` → **13 passed, 1 warning (Starlette httpx deprecation) in 6.76s**.
+- **Integration assertions added:**
+  - `tools/list` returns 7 tools.
+  - Compact JSON separator check (`": "` absent in header).
+  - Verifies `tenant_id` / `canonical_key` stripped from compact `search_enterprise_context` entities and `get_dependencies` root.
+  - Verifies `evidence` omitted from compact `analyze_change_impact`.
+  - Verifies `path_prefix` filtering, `max_tokens=80` truncation (`truncated: true`), `get_change_context`, `get_file_outline`, and cross-tenant HTTP `403` isolation on `get_file_outline`.
+- **Frontend build:** `tsc -b && vite build` → **succeeded** (`1574 modules`, `dist/assets/index-BBjrSsN3.js` 181.14 kB, built in 7.71s).
+- **Real repository benchmark (`Eagle-Lens`, `proj_3c1fa5e98ef3`):** Measured before and after on the active snapshot (`data/ecip_local.db`); exact numbers in Section 2.
+- **Not measured:** Live server memory RSS, end-to-end browser click-through (no frontend changes made), and recall delta after Codex's Python `CALLS` parser.
+
+### 13. Performance Improvements
+- **-57.5% to -98.6% MCP response token reduction** across `search_enterprise_context`, `get_dependencies`, and `analyze_change_impact` on `Eagle-Lens`.
+- Reduced multi-turn AI-assistant workflows (3+ exploratory calls → 1 `get_change_context` call, ~1,522 tokens).
+- `get_file_outline` enables targeted line-range reads instead of loading entire source files (~471 tokens for `sdp_client.py`).
+
+### 14. Security Improvements
+- Verified cross-tenant isolation (`403 ACCESS_DENIED`) on the new `get_file_outline` MCP tool using a second registered organization's MCP token.
+- Eliminated unnecessary leakage of internal `tenant_id`, `canonical_key`, `source_resource_id`, and `project_id` metadata in compact MCP responses.
+- All MCP tools remain strictly read-only (`read_only: True`).
+
+### 15. Known Limitations
+- `get_file_outline` and `analyze_change_impact` depend on the quality of edges in the active snapshot. Currently `main` does not yet include cross-file Python `CALLS` edges (implemented on `codex`) or Java/JS/TS cross-file `IMPORTS`/`CALLS` edges.
+- Token budget estimation uses `bytes // 4` rather than a model-specific tokenizer (e.g., `tiktoken`).
+- Retrieval remains lexical/TF-IDF without dense embeddings.
+
+### 16. Breaking Changes and Migration Instructions
+- **Breaking:** MCP `tools/list` now exposes 7 tools (previously 5), and MCP `get_dependencies` / `analyze_change_impact` return compact shapes **by default** (`compact=True`). Any external MCP client expecting the old verbose payloads can pass `"compact": false`.
+- **Migration:** Restart the intelligence API backend to pick up the updated MCP server. No database migration or rescan is required.
+
+### 17. Pending Improvements
+- Integrate Codex's Python qualified method names and cross-file `CALLS` edges (once approved for merge) and re-run the `Eagle-Lens` benchmark to measure improved impact/outline recall.
+- Add Java/JS/TS cross-file `IMPORTS`/`CALLS` extraction.
+- Add optional `get_symbol_snippet` MCP tool for fetching exact function bodies by line range without local file access.
+- Replace `bytes // 4` heuristic if exact tokenizer budgets are required.
+
+### 18. Implementation History
+- **2026-12-28 (`98a9924`):** Optimized MCP tool payloads (`compact=True` defaults on `search_enterprise_context`, `get_dependencies`, `analyze_change_impact`, slim JSON, `path_prefix`, `max_tokens`), added `get_change_context` and `get_file_outline` MCP tools, fixed `get_file_outline` exact/basename ranking, benchmarked on `Eagle-Lens`, and added integration & tenant-isolation tests.

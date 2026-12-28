@@ -19,6 +19,138 @@ from app.services.stores import get_active_snapshot_id, graph_repo, vector_repo
 from libs.contracts.models import utc_now_iso
 from libs.ontology.schema import EntityType, ImpactCategory, VerificationStatus
 
+_IMPACT_CAT_SHORT = {
+    "DIRECT_VERIFIED": "DIRECT",
+    "TRANSITIVE_VERIFIED": "TRANSITIVE",
+    "POSSIBLE": "INFERRED",
+    "STALE": "STALE",
+    "UNKNOWN": "UNKNOWN",
+}
+
+
+def _approx_tokens(obj: Any) -> int:
+    return len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) // 4
+
+
+def _compact_entity(e: dict[str, Any]) -> dict[str, Any]:
+    attrs = e.get("attributes") or {}
+    item: dict[str, Any] = {
+        "id": e["entity_id"],
+        "type": e["entity_type"],
+        "name": e["display_name"],
+    }
+    path = attrs.get("path")
+    if path and path != e["display_name"]:
+        item["path"] = path
+    line_start = attrs.get("line_start")
+    if line_start is not None:
+        line_end = attrs.get("line_end")
+        item["lines"] = [line_start, line_end] if line_end is not None else [line_start]
+    return item
+
+
+def _compact_chunk(c: dict[str, Any]) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "score": c["score"],
+        "file": c["file_path"],
+    }
+    repo = (c.get("metadata") or {}).get("repository")
+    if repo:
+        item["repo"] = repo
+    if c.get("line_start") is not None or c.get("line_end") is not None:
+        item["lines"] = [c.get("line_start"), c.get("line_end")]
+    if c.get("evidence_id"):
+        item["ev"] = c["evidence_id"]
+    return item
+
+
+def _compact_impact(i: dict[str, Any]) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "name": i["entity_name"],
+        "type": i["entity_type"],
+        "cat": _IMPACT_CAT_SHORT.get(i["impact_category"], i["impact_category"]),
+        "hop": i["hop_count"],
+        "rel": i["relationship_type"],
+    }
+    path_names = i.get("path_names") or []
+    if path_names:
+        item["via"] = " -> ".join(path_names)
+    return item
+
+
+def _trim_to_token_budget(payload: dict[str, Any], list_keys: list[str], max_tokens: Optional[int]) -> dict[str, Any]:
+    if not max_tokens or max_tokens <= 0:
+        return payload
+    trimmed = False
+    while _approx_tokens(payload) > max_tokens:
+        # Pop from the longest trimmable list first to preserve balance
+        candidates = [k for k in list_keys if isinstance(payload.get(k), list) and len(payload[k]) > 0]
+        if not candidates:
+            break
+        longest = max(candidates, key=lambda k: len(payload[k]))
+        items = payload[longest]
+        cut = max(1, len(items) // 5) if len(items) > 10 else 1
+        del items[-cut:]
+        trimmed = True
+    if trimmed:
+        payload["truncated"] = True
+    return payload
+
+
+def _matches_path_prefix(path_val: Optional[str], path_prefix: Optional[str]) -> bool:
+    if not path_prefix:
+        return True
+    if not path_val:
+        return False
+    norm_val = path_val.replace("\\", "/").lstrip("./").lower()
+    norm_pref = path_prefix.replace("\\", "/").lstrip("./").lower()
+    return norm_val.startswith(norm_pref) or f"/{norm_pref}" in norm_val
+
+
+def compact_dependencies(
+    trav: dict[str, Any],
+    *,
+    max_items: int = 80,
+    max_tokens: Optional[int] = None,
+) -> dict[str, Any]:
+    root = trav.get("root")
+    if not root:
+        return {"root": None, "deps": [], "truncated": False}
+
+    name_by_id = {n["entity_id"]: n["display_name"] for n in trav.get("nodes", [])}
+    type_by_id = {n["entity_id"]: n["entity_type"] for n in trav.get("nodes", [])}
+
+    deps: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for e in trav.get("edges", []):
+        src = name_by_id.get(e["source_entity_id"], e["source_entity_id"])
+        tgt = name_by_id.get(e["target_entity_id"], e["target_entity_id"])
+        rel = e["relationship_type"]
+        sig = (src, rel, tgt)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        item: dict[str, Any] = {
+            "from": src,
+            "rel": rel,
+            "to": tgt,
+            "to_type": type_by_id.get(e["target_entity_id"], "Unknown"),
+        }
+        v_status = e.get("verification_status")
+        if v_status and v_status != VerificationStatus.VERIFIED.value:
+            item["status"] = v_status
+        deps.append(item)
+
+    total = len(deps)
+    truncated = bool(trav.get("truncated")) or total > max_items
+    result: dict[str, Any] = {
+        "root": _compact_entity(root),
+        "total_deps": total,
+        "deps": deps[:max_items],
+        "truncated": truncated,
+    }
+    return _trim_to_token_budget(result, ["deps"], max_tokens)
+
 
 def fetch_evidence_map(tenant_id: str, project_id: str, evidence_ids: list[str]) -> dict[str, dict[str, Any]]:
     if not evidence_ids:
@@ -59,24 +191,33 @@ def search_enterprise_context(
     query: str,
     source_types: Optional[list[str]] = None,
     entity_type: Optional[str] = None,
+    path_prefix: Optional[str] = None,
     limit: int = 20,
     dedupe_by_file: bool = True,
     compact: bool = False,
+    max_tokens: Optional[int] = None,
 ) -> dict[str, Any]:
     request_id = str(uuid.uuid4())
     snapshot_id = get_active_snapshot_id(tenant_id, project_id)
     if not snapshot_id:
-        return {
-            "request_id": request_id,
-            "graph_version_id": None,
+        base_empty: dict[str, Any] = {
             "status": "INSUFFICIENT_EVIDENCE",
             "query": query,
             "entities": [],
             "chunks": [],
-            "evidence": {},
-            "summary": "No published graph snapshot exists yet for this project. Connect a source and run a scan.",
             "coverage_gaps": ["No published graph snapshot available"],
         }
+        if not compact:
+            base_empty = {
+                "request_id": request_id,
+                "graph_version_id": None,
+                **base_empty,
+                "evidence": {},
+                "summary": "No published graph snapshot exists yet for this project. Connect a source and run a scan.",
+            }
+        return base_empty
+
+    fetch_limit = min(limit * 3, 200) if path_prefix else limit
 
     # 1. Exact / deterministic entity search
     entities = graph_repo.list_entities(
@@ -85,8 +226,14 @@ def search_enterprise_context(
         graph_version_id=snapshot_id,
         entity_type=entity_type,
         search=query if query.strip() else None,
-        limit=limit,
+        limit=fetch_limit,
     )
+    if path_prefix:
+        entities = [
+            e for e in entities
+            if _matches_path_prefix((e.get("attributes") or {}).get("path") or e.get("display_name"), path_prefix)
+        ]
+    entities = entities[:limit]
 
     # 2. Hybrid vector/lexical search over indexed chunks (deduplicated per file for high recall)
     chunks = vector_repo.hybrid_search(
@@ -95,26 +242,16 @@ def search_enterprise_context(
         graph_version_id=snapshot_id,
         query=query,
         source_types=source_types,
-        limit=limit,
+        limit=fetch_limit,
         dedupe_by_file=dedupe_by_file,
     )
+    if path_prefix:
+        chunks = [c for c in chunks if _matches_path_prefix(c.get("file_path"), path_prefix)]
+    chunks = chunks[:limit]
 
-    # 3. Gather traceable evidence records (omit bulky raw excerpts in compact mode)
+    # 3. Gather traceable evidence records (omit bulky raw excerpts & DB metadata in compact mode)
     ev_ids = [c["evidence_id"] for c in chunks if c.get("evidence_id")]
     evidence_map = {} if compact else fetch_evidence_map(tenant_id, project_id, ev_ids)
-    if compact:
-        chunks = [
-            {
-                "score": c["score"],
-                "file_path": c["file_path"],
-                "repository": c.get("metadata", {}).get("repository"),
-                "line_start": c["line_start"],
-                "line_end": c["line_end"],
-                "source_type": c["source_type"],
-                "evidence_id": c["evidence_id"],
-            }
-            for c in chunks
-        ]
 
     coverage_gaps: list[str] = []
     if not entities and not chunks:
@@ -133,6 +270,17 @@ def search_enterprise_context(
             f"and {len(chunks)} evidence-backed chunk{'s' if len(chunks) == 1 else ''} "
             f"in active snapshot."
         )
+
+    if compact:
+        compact_result: dict[str, Any] = {
+            "status": status,
+            "query": query,
+            "entities": [_compact_entity(e) for e in entities],
+            "chunks": [_compact_chunk(c) for c in chunks],
+        }
+        if coverage_gaps:
+            compact_result["coverage_gaps"] = coverage_gaps
+        return _trim_to_token_budget(compact_result, ["chunks", "entities"], max_tokens)
 
     return {
         "request_id": request_id,
@@ -155,12 +303,24 @@ def analyze_change_impact(
     target_entity_id: Optional[str] = None,
     max_depth: int = IMPACT_MAX_DEPTH,
     created_by: Optional[str] = None,
+    compact: bool = False,
+    max_impacts: Optional[int] = None,
+    max_tokens: Optional[int] = None,
 ) -> dict[str, Any]:
     analysis_id = str(uuid.uuid4())
     snapshot_id = get_active_snapshot_id(tenant_id, project_id)
     now = utc_now_iso()
 
     if not snapshot_id:
+        if compact:
+            return {
+                "status": "INSUFFICIENT_EVIDENCE",
+                "seeds": [],
+                "total_impacts": 0,
+                "impacts": [],
+                "tests": [],
+                "coverage_gaps": ["Project has no published graph snapshot yet."],
+            }
         return {
             "analysis_id": analysis_id,
             "tenant_id": tenant_id,
@@ -384,4 +544,272 @@ def analyze_change_impact(
             ),
         )
 
-    return result
+    if not compact:
+        return result
+
+    cap = max(max_impacts, 1) if max_impacts is not None else len(impacts)
+    compact_impacts = [_compact_impact(i) for i in impacts[:cap]]
+    compact_res: dict[str, Any] = {
+        "status": result["status"],
+        "seeds": [
+            {"id": s["entity_id"], "type": s["entity_type"], "name": s["display_name"]}
+            for s in seed_entities
+        ],
+        "summary": summary,
+        "total_impacts": len(impacts),
+        "impacts": compact_impacts,
+        "tests": [
+            {"name": t["name"], **({"path": t["path"]} if t.get("path") else {})}
+            for t in tests_to_review[:20]
+        ],
+    }
+    if len(impacts) > cap:
+        compact_res["truncated"] = True
+    if warnings:
+        compact_res["warnings"] = warnings
+    return _trim_to_token_budget(compact_res, ["impacts", "tests"], max_tokens)
+
+
+def get_change_context(
+    *,
+    tenant_id: str,
+    project_id: str,
+    query: str,
+    path_prefix: Optional[str] = None,
+    max_files: int = 15,
+    include_impacts: bool = True,
+    include_snippets: bool = False,
+    max_tokens: int = 2500,
+) -> dict[str, Any]:
+    """Single-call, token-budgeted edit planner for AI coding assistants.
+
+    Merges deduplicated hybrid search hits, matched symbols per file, compact
+    change-impact results, and related tests into one tight payload.
+    """
+    snapshot_id = get_active_snapshot_id(tenant_id, project_id)
+    if not snapshot_id:
+        return {
+            "status": "INSUFFICIENT_EVIDENCE",
+            "query": query,
+            "files": [],
+            "impacts": [],
+            "tests": [],
+        }
+
+    file_cap = min(max(max_files, 1), 60)
+    search_limit = min(file_cap * 3, 120) if path_prefix else file_cap
+
+    raw_chunks = vector_repo.hybrid_search(
+        tenant_id=tenant_id,
+        project_id=project_id,
+        graph_version_id=snapshot_id,
+        query=query,
+        limit=search_limit,
+        dedupe_by_file=True,
+    )
+    if path_prefix:
+        raw_chunks = [c for c in raw_chunks if _matches_path_prefix(c.get("file_path"), path_prefix)]
+
+    matched_entities = graph_repo.list_entities(
+        tenant_id=tenant_id,
+        project_id=project_id,
+        graph_version_id=snapshot_id,
+        search=query if query.strip() else None,
+        limit=min(file_cap * 4, 120),
+    )
+
+    symbols_by_file: dict[str, list[str]] = {}
+    for e in matched_entities:
+        if e["entity_type"] == EntityType.FILE.value:
+            continue
+        fp = (e.get("attributes") or {}).get("path") or ""
+        if not fp or not _matches_path_prefix(fp, path_prefix):
+            continue
+        bucket = symbols_by_file.setdefault(fp, [])
+        label = e["display_name"]
+        if label not in bucket and len(bucket) < 6:
+            bucket.append(label)
+
+    files: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    test_refs: list[str] = []
+
+    for c in raw_chunks[:file_cap]:
+        fp = c.get("file_path") or ""
+        if not fp or fp in seen_paths:
+            continue
+        seen_paths.add(fp)
+        entry: dict[str, Any] = {
+            "file": fp,
+            "score": c["score"],
+        }
+        repo = (c.get("metadata") or {}).get("repository")
+        if repo:
+            entry["repo"] = repo
+        if c.get("line_start") is not None or c.get("line_end") is not None:
+            entry["lines"] = [c.get("line_start"), c.get("line_end")]
+        syms = symbols_by_file.get(fp)
+        if syms:
+            entry["symbols"] = syms
+        if include_snippets and c.get("excerpt"):
+            entry["snippet"] = c["excerpt"][:240]
+        files.append(entry)
+        if "test" in fp.lower() and fp not in test_refs:
+            test_refs.append(fp)
+
+    # Also include files that had symbol matches but didn't appear in top chunks
+    for fp, syms in symbols_by_file.items():
+        if len(files) >= file_cap:
+            break
+        if fp in seen_paths:
+            continue
+        seen_paths.add(fp)
+        files.append({"file": fp, "symbols": syms})
+        if "test" in fp.lower() and fp not in test_refs:
+            test_refs.append(fp)
+
+    impacts: list[dict[str, Any]] = []
+    if include_impacts:
+        imp_res = analyze_change_impact(
+            tenant_id=tenant_id,
+            project_id=project_id,
+            change_description=query,
+            max_depth=3,
+            compact=True,
+            max_impacts=20,
+        )
+        impacts = imp_res.get("impacts", [])
+        for t in imp_res.get("tests", []):
+            ref = t.get("path") or t.get("name")
+            if ref and ref not in test_refs:
+                test_refs.append(ref)
+
+    status = "OK" if (files or impacts) else "INSUFFICIENT_EVIDENCE"
+    payload: dict[str, Any] = {
+        "status": status,
+        "query": query,
+        "files": files,
+        "impacts": impacts,
+        "tests": test_refs[:15],
+    }
+    return _trim_to_token_budget(payload, ["impacts", "files", "tests"], max_tokens)
+
+
+def get_file_outline(
+    *,
+    tenant_id: str,
+    project_id: str,
+    file_path: str,
+    max_symbols: int = 80,
+    max_tokens: int = 1500,
+) -> dict[str, Any]:
+    """Return a compact symbol + line-range outline and direct links for one file."""
+    snapshot_id = get_active_snapshot_id(tenant_id, project_id)
+    if not snapshot_id:
+        return {"status": "INSUFFICIENT_EVIDENCE", "file": file_path, "symbols": [], "links": []}
+
+    norm_target = file_path.replace("\\", "/").lstrip("./").lower()
+    with connect_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT entity_id, entity_type, display_name, attributes_json
+            FROM graph_entities
+            WHERE tenant_id=? AND project_id=? AND graph_version_id=?
+              AND (LOWER(display_name) LIKE ? OR LOWER(attributes_json) LIKE ?)
+            LIMIT 500
+            """,
+            (tenant_id, project_id, snapshot_id, f"%{norm_target}%", f"%{norm_target}%"),
+        ).fetchall()
+
+    # Pick the single best-matching file path: exact match > basename match > substring match
+    file_candidates: list[tuple[int, str, str]] = []
+    for r in rows:
+        if r["entity_type"] != EntityType.FILE.value:
+            continue
+        attrs = json.loads(r["attributes_json"] or "{}")
+        row_path = str(attrs.get("path") or r["display_name"]).replace("\\", "/").lstrip("./")
+        row_path_l = row_path.lower()
+        if row_path_l == norm_target:
+            file_candidates.append((0, r["entity_id"], row_path))
+        elif row_path_l.endswith("/" + norm_target):
+            file_candidates.append((1, r["entity_id"], row_path))
+        elif norm_target in row_path_l:
+            file_candidates.append((2, r["entity_id"], row_path))
+
+    file_ent_id: Optional[str] = None
+    matched_path: Optional[str] = None
+    if file_candidates:
+        file_candidates.sort(key=lambda x: (x[0], len(x[2]), x[2]))
+        _, file_ent_id, matched_path = file_candidates[0]
+
+    matched_path_l = (matched_path or "").lower()
+    symbols: list[dict[str, Any]] = []
+    entity_ids: set[str] = {file_ent_id} if file_ent_id else set()
+
+    for r in rows:
+        if r["entity_type"] == EntityType.FILE.value:
+            continue
+        attrs = json.loads(r["attributes_json"] or "{}")
+        row_path = str(attrs.get("path") or r["display_name"]).replace("\\", "/").lstrip("./")
+        row_path_l = row_path.lower()
+        if matched_path_l:
+            if row_path_l != matched_path_l:
+                continue
+        elif not (row_path_l == norm_target or row_path_l.endswith("/" + norm_target) or norm_target in row_path_l):
+            continue
+        entity_ids.add(r["entity_id"])
+        sym_item: dict[str, Any] = {"type": r["entity_type"], "name": r["display_name"]}
+        if attrs.get("line_start") is not None:
+            sym_item["lines"] = (
+                [attrs["line_start"], attrs["line_end"]]
+                if attrs.get("line_end") is not None
+                else [attrs["line_start"]]
+            )
+        symbols.append(sym_item)
+
+    if not file_ent_id and not symbols:
+        return {"status": "INSUFFICIENT_EVIDENCE", "file": file_path, "symbols": [], "links": []}
+
+    symbols.sort(key=lambda s: (s.get("lines", [999999])[0], s["name"]))
+    cap = min(max(max_symbols, 1), 200)
+
+    links: list[dict[str, str]] = []
+    if entity_ids:
+        placeholders = ",".join("?" for _ in entity_ids)
+        id_list = list(entity_ids)
+        with connect_db() as conn:
+            rel_rows = conn.execute(
+                f"""
+                SELECT DISTINCT gr.relationship_type, gr.source_entity_id, gr.target_entity_id,
+                       se.display_name AS src_name, te.display_name AS tgt_name
+                FROM graph_relationships gr
+                JOIN graph_entities se
+                  ON se.tenant_id=gr.tenant_id AND se.project_id=gr.project_id
+                 AND se.graph_version_id=gr.graph_version_id AND se.entity_id=gr.source_entity_id
+                JOIN graph_entities te
+                  ON te.tenant_id=gr.tenant_id AND te.project_id=gr.project_id
+                 AND te.graph_version_id=gr.graph_version_id AND te.entity_id=gr.target_entity_id
+                WHERE gr.tenant_id=? AND gr.project_id=? AND gr.graph_version_id=?
+                  AND gr.relationship_type != 'CONTAINS'
+                  AND (gr.source_entity_id IN ({placeholders}) OR gr.target_entity_id IN ({placeholders}))
+                LIMIT 60
+                """,
+                [tenant_id, project_id, snapshot_id, *id_list, *id_list],
+            ).fetchall()
+        for rr in rel_rows:
+            links.append({
+                "from": rr["src_name"],
+                "rel": rr["relationship_type"],
+                "to": rr["tgt_name"],
+            })
+
+    payload: dict[str, Any] = {
+        "status": "OK",
+        "file": matched_path or file_path,
+        "id": file_ent_id,
+        "symbols": symbols[:cap],
+        "links": links,
+    }
+    if len(symbols) > cap:
+        payload["truncated"] = True
+    return _trim_to_token_budget(payload, ["links", "symbols"], max_tokens)

@@ -1,23 +1,23 @@
-# GraphMap development workflow for Codex
+# GraphMap shared development workflow
 
-Apply these instructions only to development work in viral-yash/graphmap-project (ECIP). Keep read-only requests read-only.
+These rules apply only to viral-yash/graphmap-project (ECIP). Keep read-only requests read-only.
 
 ## Before editing
 
-- Check the remote, branch and working tree. Preserve user changes. Fetch origin and safely switch to codex if needed. Update from origin/codex by fast-forward only.
-- Work and push exclusively on codex. Leave main and antigravity untouched. Never force-push or discard work. Obtain explicit user approval before merging or cherry-picking between branches.
-- Compare HEAD with both origin/main and origin/antigravity using git diff and git log --left-right. Review the README, relevant SRS and TADD sections, both local comparisons and Antigravity's latest code. Read its notes with `git show origin/antigravity:docs/changes-vs-main.md` and `git show origin/antigravity:docs/changes-vs-codex.md` when present. If missing, use the branch diff and note the gap.
-- Check overlapping work, compatibility and conflict risks independently. Avoid duplicating completed features. When asked to continue development, prioritize a demonstrable gap and explain the choice.
+Both Codex and Antigravity develop and push on dev. Leave main, codex and antigravity unchanged unless the user explicitly requests otherwise. Preserve uncommitted work. Never force push, reset shared history or discard another contributor's changes.
 
-## Implement and verify
+Check the remote, status and current branch. Fetch origin, switch safely to dev and fast-forward from origin/dev when possible. Review recent commits, the diff against origin/main, both shared documents, relevant requirements and architecture. Check for any new work on the former agent branches. Avoid duplicating changes. Obtain explicit approval for cross-branch merges or cherry-picks.
 
-Preserve tenant isolation, authorization, evidence quality and API compatibility. Add regression coverage for fixes. For application changes, run `python -m pytest -q tests` at the root and `npm run build` in frontend. Start the API and dashboard, verify health and login, and test affected workflows. For indexing changes, scan real code and compare results on identical inputs. Distinguish inferred links from verified behavior. Record observed results, limitations and skipped checks. For documentation alone, verify paths, branch references and the diff.
+## Verification
 
-## Publish and hand off
+Preserve tenant isolation, authorization, evidence quality and API compatibility. Add regression tests. For application changes run `python -m pytest -q tests` from the root and `npm run build` in frontend. Start the app, verify health, login and affected workflows. For indexing changes compare real scans on identical inputs. Record measured results, limitations and skipped checks. For documentation alone check paths, references and diffs.
 
-1. Review the diff and staged files. Exclude secrets, databases, generated output and unrelated edits. Verify the branch and commit the implementation.
-2. Fetch origin again and review changes on both comparison branches. Maintain exactly two comparison documents in this repository, updating each in place after every implementation. Preserve useful history. Include UTC review time, baseline and implementation SHAs, comparison links and validation results.
-   - [Changes versus main](docs/changes-vs-main.md) covers cumulative features, fixes, affected files, architecture, API, schema, dependencies, migration, risks and remaining work as applicable.
-   - [Antigravity handoff](docs/changes-vs-antigravity.md) covers branch-specific and shared features, file conflicts, compatibility, test differences, recommended integration order and next steps for each agent. Use feature and file tables when comparing alternatives.
-3. Commit the two updated documents separately. Run `git diff --check` on the complete change range. Confirm the current branch is codex and push with `git push origin HEAD:refs/heads/codex`. Verify remote revisions and report concurrent changes.
-4. Summarize what changed, tests and measured results, unresolved risks, branch status and next steps. Link the commits, both documents and any verified preview.
+## Shared handoff
+
+Review staged changes for unintended files, secrets and generated output. Commit implementation first. Fetch again and reconcile concurrent origin/dev changes without overwriting them. Resolve conflicts preserving both agents' work and retest the combined result. Never force a rejected push.
+
+Maintain exactly two living documents in place. Record UTC review time, baseline and implementation revisions, tests and limitations. Preserve useful history.
+- [Changes since main](docs/changes-vs-main.md) tracks cumulative features, fixes, compatibility, migrations and risks.
+- [Integration handoff](docs/integration-handoff.md) tracks contributions, overlaps, conflict resolutions, open issues and recommendations for each agent.
+
+Commit documentation separately. Check the full diff, verify the branch is dev and push only with `git push origin HEAD:refs/heads/dev`. Verify remote revisions. Report commits, results, remaining risks, both documents and any verified preview.
