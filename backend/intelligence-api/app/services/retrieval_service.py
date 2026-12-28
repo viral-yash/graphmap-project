@@ -58,42 +58,31 @@ _DOMAIN_EXPANSIONS: dict[str, list[str]] = {
     "servicedesk": ["service_desk", "sdp_client", "manageengine"],
     "sdp": ["sdp_client", "servicedesk", "webhook_sdp"],
     "sdp_client": ["sdpclient", "servicedesk", "manageengine"],
-    "ticket": ["remediation_ticket", "ticket_services", "webhook_sdp"],
-    "tickets": ["remediation_ticket", "ticket_services", "ticket"],
-    "oauth": ["token", "auth", "authorization"],
-    "webhook": ["webhook_sdp", "callback", "hook"],
-    "config": ["settings", "env", "configuration"],
-    "timeout": ["retry", "backoff", "client"],
-    "error": ["exception", "fallback", "status"],
+    "webhook_sdp": ["webhook_remediation_sdp", "sdp_client"],
+    "remediation_ticket": ["remediation_tickets", "webhook_remediation_sdp"],
 }
 
 
-def expand_query_terms(query: str, *, max_extra_queries: int = 3) -> list[str]:
-    """Generate deterministic multi-term query variants for higher recall."""
+def expand_query_terms(query: str, *, max_extra_queries: int = 1) -> list[str]:
+    """Generate focused deterministic identifier variants (avoids generic noise)."""
     q_clean = (query or "").strip()
     if not q_clean:
         return []
     tokens = _extract_nl_tokens(q_clean)
     extra_terms: list[str] = []
     for tok in tokens:
-        # Compound identifier splits / joins
         if "_" in tok:
             joined = tok.replace("_", "")
-            if len(joined) >= 4:
+            if len(joined) >= 4 and joined not in tokens:
                 extra_terms.append(joined)
         for syn in _DOMAIN_EXPANSIONS.get(tok, []):
             if syn not in tokens and syn not in extra_terms:
                 extra_terms.append(syn)
-    # Build up to max_extra_queries compact secondary queries
-    variants: list[str] = []
     unique_extra = list(dict.fromkeys(extra_terms))
-    for i in range(0, min(len(unique_extra), max_extra_queries * 2), 2):
-        chunk = unique_extra[i:i + 2]
-        if chunk:
-            variants.append(" ".join(chunk))
-        if len(variants) >= max_extra_queries:
-            break
-    return variants
+    if not unique_extra:
+        return []
+    # Return one compact high-signal variant query (keeps latency & precision tight)
+    return [" ".join(unique_extra[:4])][:max_extra_queries]
 
 
 def _detect_coverage_gaps(
@@ -570,7 +559,7 @@ def search_enterprise_context(
         prefer_impl=prefer_impl,
         include_tests=include_tests,
     )
-    expanded_variants = expand_query_terms(query, max_extra_queries=2) if expand_query else []
+    expanded_variants = expand_query_terms(query, max_extra_queries=1) if expand_query else []
     ranked_lists: list[list[dict[str, Any]]] = [primary_chunks]
     for variant in expanded_variants:
         v_chunks = vector_repo.hybrid_search(
@@ -579,7 +568,7 @@ def search_enterprise_context(
             graph_version_id=snapshot_id,
             query=variant,
             source_types=source_types,
-            limit=max(20, fetch_limit // 2),
+            limit=max(40, fetch_limit),
             dedupe_by_file=dedupe_by_file,
             prefer_impl=prefer_impl,
             include_tests=include_tests,
@@ -641,6 +630,33 @@ def search_enterprise_context(
             f"in active snapshot."
         )
 
+    if compact:
+        compact_chunks = [_compact_chunk(c) for c in chunks]
+        # Keep compact entity list tight so high-recall chunk discovery stays well under token budgets
+        compact_entities = [_compact_entity(e) for e in entities[:min(limit, 12)]]
+        compact_result: dict[str, Any] = {
+            "status": status,
+            "query": query,
+            "entities": compact_entities,
+        }
+        if separate_tests:
+            compact_result["impl_chunks"] = [cc for cc, raw in zip(compact_chunks, chunks) if not raw.get("is_test")]
+            compact_result["test_chunks"] = [cc for cc, raw in zip(compact_chunks, chunks) if raw.get("is_test")]
+        else:
+            compact_result["chunks"] = compact_chunks
+        if dep_files:
+            compact_result["related_files"] = dep_files[:15]
+        # Only include actionable gaps in compact mode (omit boilerplate & skip full edge count scan)
+        actionable_gaps = [g for g in base_gaps]
+        if raw_chunk_count > limit:
+            actionable_gaps.append(f"truncated:{raw_chunk_count}>{limit}")
+        if not include_tests:
+            actionable_gaps.append("tests_excluded")
+        if actionable_gaps:
+            compact_result["coverage_gaps"] = actionable_gaps
+        trim_keys = ["impl_chunks", "test_chunks", "entities"] if separate_tests else ["chunks", "entities"]
+        return _trim_to_token_budget(compact_result, trim_keys, max_tokens)
+
     coverage_gaps = _detect_coverage_gaps(
         tenant_id=tenant_id,
         project_id=project_id,
@@ -650,25 +666,6 @@ def search_enterprise_context(
         expanded_variants=expanded_variants,
         base_gaps=base_gaps,
     )
-
-    if compact:
-        compact_chunks = [_compact_chunk(c) for c in chunks]
-        compact_result: dict[str, Any] = {
-            "status": status,
-            "query": query,
-            "entities": [_compact_entity(e) for e in entities],
-        }
-        if separate_tests:
-            compact_result["impl_chunks"] = [cc for cc, raw in zip(compact_chunks, chunks) if not raw.get("is_test")]
-            compact_result["test_chunks"] = [cc for cc, raw in zip(compact_chunks, chunks) if raw.get("is_test")]
-        else:
-            compact_result["chunks"] = compact_chunks
-        if dep_files:
-            compact_result["related_files"] = dep_files[:15]
-        if coverage_gaps:
-            compact_result["coverage_gaps"] = coverage_gaps
-        trim_keys = ["impl_chunks", "test_chunks", "entities"] if separate_tests else ["chunks", "entities"]
-        return _trim_to_token_budget(compact_result, trim_keys, max_tokens)
 
     res_full: dict[str, Any] = {
         "request_id": request_id,

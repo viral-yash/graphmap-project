@@ -20,6 +20,14 @@ _TEST_QUERY_TERMS = frozenset({
     "test", "tests", "testing", "pytest", "unittest", "junit", "jest", "vitest",
     "spec", "specs", "mock", "mocks", "mocking", "fixture", "fixtures", "assert",
 })
+_GENERIC_QUERY_TERMS = frozenset({
+    "client", "clients", "service", "services", "handler", "handlers",
+    "error", "errors", "status", "request", "requests", "response", "responses",
+    "config", "configs", "utils", "util", "helper", "helpers", "data", "item",
+    "items", "user", "users", "model", "models", "schema", "schemas", "base",
+    "core", "app", "api", "index", "main", "type", "types", "get", "post",
+    "put", "delete", "list", "create", "update", "send", "handle", "manager",
+})
 _TEST_PATH_RE = re.compile(
     r"(^|/)(tests?|__tests__|specs?|test[-_][^/]*)(/|$)|"
     r"(^|/)test_[^/]+\.py$|"
@@ -104,6 +112,8 @@ class LocalVectorRepository(VectorRepository):
         return conn
 
     def _init_schema(self) -> None:
+        self._fts_enabled = True
+        self._fts_ready_scopes: set[tuple[str, str, str]] = set()
         with self._connect() as conn:
             conn.executescript(
                 """
@@ -129,6 +139,73 @@ class LocalVectorRepository(VectorRepository):
                     ON vector_chunks (tenant_id, project_id, graph_version_id);
                 """
             )
+            try:
+                conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS vector_chunks_fts USING fts5(
+                        chunk_id UNINDEXED,
+                        tenant_id UNINDEXED,
+                        project_id UNINDEXED,
+                        graph_version_id UNINDEXED,
+                        file_path,
+                        symbol_fqn,
+                        text,
+                        tokenize='unicode61'
+                    )
+                    """
+                )
+            except sqlite3.OperationalError:
+                self._fts_enabled = False
+
+    def ensure_fts_indexed(self, tenant_id: str, project_id: str, graph_version_id: str) -> int:
+        """Lazily populate FTS5 rows for a snapshot if missing. Returns row count inserted."""
+        if not self._fts_enabled:
+            return 0
+        scope = (tenant_id, project_id, graph_version_id)
+        if scope in self._fts_ready_scopes:
+            return 0
+        with self._connect() as conn:
+            vc_cnt = int(conn.execute(
+                "SELECT COUNT(*) FROM vector_chunks WHERE tenant_id=? AND project_id=? AND graph_version_id=?",
+                scope,
+            ).fetchone()[0])
+            if vc_cnt == 0:
+                return 0
+            fts_cnt = int(conn.execute(
+                "SELECT COUNT(*) FROM vector_chunks_fts WHERE tenant_id=? AND project_id=? AND graph_version_id=?",
+                scope,
+            ).fetchone()[0])
+            if fts_cnt >= vc_cnt:
+                self._fts_ready_scopes.add(scope)
+                return 0
+            conn.execute(
+                "DELETE FROM vector_chunks_fts WHERE tenant_id=? AND project_id=? AND graph_version_id=?",
+                scope,
+            )
+            conn.execute(
+                """
+                INSERT INTO vector_chunks_fts (
+                    chunk_id, tenant_id, project_id, graph_version_id,
+                    file_path, symbol_fqn, text
+                )
+                SELECT chunk_id, tenant_id, project_id, graph_version_id,
+                       COALESCE(file_path, ''), COALESCE(symbol_fqn, ''), text
+                FROM vector_chunks
+                WHERE tenant_id=? AND project_id=? AND graph_version_id=?
+                """,
+                scope,
+            )
+            self._fts_ready_scopes.add(scope)
+            return vc_cnt
+
+    def _build_fts_match(self, terms: list[str]) -> str:
+        safe: list[str] = []
+        for t in terms:
+            cleaned = re.sub(r'[^a-zA-Z0-9_]', ' ', t).strip()
+            for piece in cleaned.split():
+                if len(piece) >= 3:
+                    safe.append(f'"{piece}"*')
+        return " OR ".join(dict.fromkeys(safe))[:400]
 
     def upsert_chunk(self, chunk: dict[str, Any]) -> None:
         with self._connect() as conn:
@@ -165,6 +242,25 @@ class LocalVectorRepository(VectorRepository):
                     json.dumps(chunk.get("metadata", {})),
                 ),
             )
+            if self._fts_enabled:
+                conn.execute("DELETE FROM vector_chunks_fts WHERE chunk_id=?", (chunk["chunk_id"],))
+                conn.execute(
+                    """
+                    INSERT INTO vector_chunks_fts (
+                        chunk_id, tenant_id, project_id, graph_version_id,
+                        file_path, symbol_fqn, text
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        chunk["chunk_id"],
+                        chunk["tenant_id"],
+                        chunk["project_id"],
+                        chunk["graph_version_id"],
+                        chunk.get("file_path") or "",
+                        chunk.get("symbol_fqn") or "",
+                        chunk["text"],
+                    ),
+                )
 
     def hybrid_search(
         self,
@@ -193,18 +289,47 @@ class LocalVectorRepository(VectorRepository):
         q_counts = Counter(q_tokens)
         wants_tests = query_asks_for_tests(query)
 
-        # Fast SQL candidate pre-filter avoids tokenizing 25K+ unrelated chunks in Python
-        filter_terms = list(dict.fromkeys([t for t in q_tokens if len(t) >= 3]))[:12]
-        if filter_terms:
-            or_clauses = []
-            for term in filter_terms:
-                like = f"%{term}%"
-                or_clauses.append("(LOWER(file_path) LIKE ? OR LOWER(symbol_fqn) LIKE ? OR LOWER(text) LIKE ?)")
-                params.extend([like, like, like])
-            sql += " AND (" + " OR ".join(or_clauses) + ")"
+        raw_words = list(dict.fromkeys([t for t in q_tokens if len(t) >= 3]))
+        specific_terms = [t for t in raw_words if t not in _GENERIC_QUERY_TERMS]
+        filter_terms = (specific_terms if specific_terms else raw_words)[:12]
 
-        with self._connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
+        rows = []
+        used_fts = False
+        if self._fts_enabled and filter_terms:
+            self.ensure_fts_indexed(tenant_id, project_id, graph_version_id)
+            fts_match = self._build_fts_match(filter_terms)
+            if fts_match:
+                fts_sql = """
+                    SELECT vc.* FROM vector_chunks_fts f
+                    JOIN vector_chunks vc ON vc.chunk_id = f.chunk_id
+                    WHERE f.tenant_id=? AND f.project_id=? AND f.graph_version_id=?
+                      AND vector_chunks_fts MATCH ?
+                """
+                fts_params: list[Any] = [tenant_id, project_id, graph_version_id, fts_match]
+                if source_types:
+                    placeholders = ",".join("?" for _ in source_types)
+                    fts_sql += f" AND vc.source_type IN ({placeholders})"
+                    fts_params.extend(source_types)
+                fts_sql += " LIMIT 2500"
+                try:
+                    with self._connect() as conn:
+                        rows = conn.execute(fts_sql, fts_params).fetchall()
+                    used_fts = True
+                except sqlite3.OperationalError:
+                    rows = []
+                    used_fts = False
+
+        if not used_fts:
+            # Fallback LIKE pre-filter when FTS5 is unavailable or query has no indexable terms
+            if filter_terms:
+                or_clauses = []
+                for term in filter_terms:
+                    like = f"%{term}%"
+                    or_clauses.append("(LOWER(file_path) LIKE ? OR LOWER(symbol_fqn) LIKE ? OR LOWER(text) LIKE ?)")
+                    params.extend([like, like, like])
+                sql += " AND (" + " OR ".join(or_clauses) + ")"
+            with self._connect() as conn:
+                rows = conn.execute(sql, params).fetchall()
 
         if not rows:
             return []
@@ -234,6 +359,7 @@ class LocalVectorRepository(VectorRepository):
 
         n_docs = len(rows)
         scored: list[dict[str, Any]] = []
+        specific_set = set(specific_terms)
 
         for r, d_tokens in zip(rows, docs_tokens):
             d_counts = Counter(d_tokens)
@@ -255,27 +381,54 @@ class LocalVectorRepository(VectorRepository):
 
             cosine = dot / (math.sqrt(q_norm_sq) * math.sqrt(d_norm_sq)) if (q_norm_sq and d_norm_sq) else 0.0
 
-            # Exact identifier / substring boost
-            exact_boost = 0.0
-            if q_lower:
-                if r["symbol_fqn"] and q_lower in r["symbol_fqn"].lower():
-                    exact_boost += 0.55
-                if r["file_path"] and q_lower in r["file_path"].lower():
-                    exact_boost += 0.35
-                if q_lower in r["text"].lower():
-                    exact_boost += 0.25
+            fp_l = (r["file_path"] or "").lower()
+            sym_l = (r["symbol_fqn"] or "").lower()
+            txt_l = r["text"].lower()
 
-            raw_score = min(cosine + exact_boost, 1.0)
+            # Domain-specific boost: reward exact phrase, file/symbol hits, and multi-term coverage
+            domain_boost = 0.0
+            matched_specific = 0
+            for st in specific_set:
+                in_fp = st in fp_l
+                in_sym = st in sym_l
+                in_txt = st in txt_l
+                if in_fp or in_sym or in_txt:
+                    matched_specific += 1
+                    if in_sym:
+                        domain_boost += 0.35
+                    if in_fp:
+                        domain_boost += 0.30
+                    if in_txt:
+                        domain_boost += 0.12
+
+            if q_lower:
+                if sym_l and q_lower in sym_l:
+                    domain_boost += 0.55
+                if fp_l and q_lower in fp_l:
+                    domain_boost += 0.40
+                if q_lower in txt_l:
+                    domain_boost += 0.25
+
+            # Coverage bonus for hitting multiple distinct specific domain terms
+            if matched_specific >= 2:
+                domain_boost += 0.20 * (matched_specific - 1)
+
+            raw_score = cosine + domain_boost
+            if specific_set and matched_specific == 0:
+                # Only matched generic words (e.g. 'client'/'ticket') — sharply demote
+                raw_score *= 0.25
+
             if raw_score <= 0.0 and q_lower:
                 continue
 
             is_test = is_test_path(r["file_path"])
             if prefer_impl and is_test and not wants_tests:
                 # Keep test files retrievable, but consistently rank implementation files first
-                raw_score *= 0.72
+                raw_score *= 0.82
             elif prefer_impl and not is_test and not wants_tests:
-                raw_score = min(raw_score * 1.05, 1.0)
+                raw_score *= 1.04
 
+            # Preserve ordering granularity above 1.0 instead of clipping everything to 1.0
             score = round(raw_score, 4)
 
             scored.append(
@@ -356,11 +509,28 @@ class LocalVectorRepository(VectorRepository):
                 "DELETE FROM vector_chunks WHERE tenant_id=? AND project_id=? AND graph_version_id=?",
                 (tenant_id, project_id, graph_version_id),
             )
+            if self._fts_enabled:
+                conn.execute(
+                    "DELETE FROM vector_chunks_fts WHERE tenant_id=? AND project_id=? AND graph_version_id=?",
+                    (tenant_id, project_id, graph_version_id),
+                )
+                self._fts_ready_scopes.discard((tenant_id, project_id, graph_version_id))
 
     def delete_by_source(
         self, tenant_id: str, project_id: str, source_resource_id: str
     ) -> None:
         with self._connect() as conn:
+            if self._fts_enabled:
+                conn.execute(
+                    """
+                    DELETE FROM vector_chunks_fts
+                    WHERE chunk_id IN (
+                        SELECT chunk_id FROM vector_chunks
+                        WHERE tenant_id=? AND project_id=? AND source_resource_id=?
+                    )
+                    """,
+                    (tenant_id, project_id, source_resource_id),
+                )
             conn.execute(
                 "DELETE FROM vector_chunks WHERE tenant_id=? AND project_id=? AND source_resource_id=?",
                 (tenant_id, project_id, source_resource_id),
