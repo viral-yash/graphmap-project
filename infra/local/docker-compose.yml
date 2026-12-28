@@ -1,0 +1,49 @@
+# Optional local containerized dependencies (when Docker Desktop is installed).
+# Cloud deployment (AWS / ECS / RDS / S3) is intentionally excluded until local MVP is complete.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ecip
+      POSTGRES_USER: ecip
+      POSTGRES_PASSWORD: ecip_local_dev_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+
+  neo4j:
+    image: neo4j:5-community
+    environment:
+      NEO4J_AUTH: neo4j/ecip_local_dev_password
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    volumes:
+      - neo4j_data:/data
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ecip_local
+      MINIO_ROOT_PASSWORD: ecip_local_dev_password
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+
+volumes:
+  pg_data:
+  neo4j_data:
+  qdrant_data:
+  minio_data:

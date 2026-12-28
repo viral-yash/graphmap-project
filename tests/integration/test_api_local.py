@@ -1,0 +1,303 @@
+"""Expanded integration & security tests for ECIP local backend (targeting 85%+ coverage)."""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+# Point tests at an isolated temporary SQLite DB and object store
+_TMP = tempfile.mkdtemp(prefix="ecip_test_")
+os.environ["ECIP_DATA_DIR"] = _TMP
+os.environ["ECIP_DB_PATH"] = str(Path(_TMP) / "test.db")
+os.environ["ECIP_OBJECT_STORE_DIR"] = str(Path(_TMP) / "objects")
+os.environ["ECIP_AUTO_SEED_DEMO"] = "true"
+
+_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_ROOT / "backend"))
+sys.path.insert(0, str(_ROOT / "backend" / "intelligence-api"))
+
+from fastapi.testclient import TestClient  # noqa: E402
+from app.main import app  # noqa: E402
+
+
+def _login_demo(client: TestClient) -> dict[str, str]:
+    res = client.post("/api/v1/auth/login", json={"email": "admin@ecip.local", "password": "ecip1234"})
+    assert res.status_code == 200
+    return {"Authorization": f"Bearer {res.json()['access_token']}"}
+
+
+def test_health_ready_and_correlation_id_header():
+    with TestClient(app) as client:
+        h = client.get("/health", headers={"X-Correlation-ID": "trace-abc"})
+        assert h.status_code == 200
+        assert h.json()["mode"] == "local"
+        assert h.headers["X-Correlation-ID"] == "trace-abc"
+        assert client.get("/ready").status_code == 200
+
+
+def test_error_envelope_on_auth_and_validation_failures():
+    with TestClient(app) as client:
+        unauth = client.get("/api/v1/projects")
+        assert unauth.status_code == 401
+        assert unauth.json()["error"]["code"] == "UNAUTHENTICATED"
+        assert "correlation_id" in unauth.json()["error"]
+
+        bad_tok = client.get("/api/v1/projects", headers={"Authorization": "Bearer bogus"})
+        assert bad_tok.status_code == 401
+        assert bad_tok.json()["error"]["code"] == "INVALID_TOKEN"
+
+        bad_login = client.post("/api/v1/auth/login", json={"email": "admin@ecip.local", "password": "wrong"})
+        assert bad_login.status_code == 401
+        assert bad_login.json()["error"]["code"] == "INVALID_CREDENTIALS"
+
+        bad_payload = client.post("/api/v1/auth/login", json={"email": "only-email"})
+        assert bad_payload.status_code == 422
+        assert bad_payload.json()["error"]["code"] == "VALIDATION_ERROR"
+
+
+def test_full_platform_workflow_and_cross_tenant_isolation():
+    with TestClient(app) as client:
+        headers = _login_demo(client)
+
+        me = client.get("/api/v1/auth/me", headers=headers)
+        assert me.status_code == 200
+        assert me.json()["email"] == "admin@ecip.local"
+
+        # Workspaces & Projects CRUD
+        ws_list = client.get("/api/v1/workspaces", headers=headers)
+        assert ws_list.status_code == 200
+        new_ws = client.post("/api/v1/workspaces", headers=headers, json={"name": "QA Workspace", "description": "Testing"})
+        assert new_ws.status_code == 201
+        ws_id = new_ws.json()["id"]
+
+        bad_proj = client.post("/api/v1/projects", headers=headers, json={"workspace_id": "missing", "name": "Nope"})
+        assert bad_proj.status_code == 404
+
+        new_proj = client.post("/api/v1/projects", headers=headers, json={"workspace_id": ws_id, "name": "Empty Project"})
+        assert new_proj.status_code == 201
+        empty_pid = new_proj.json()["id"]
+
+        # Empty project search & impact handle gracefully with INSUFFICIENT_EVIDENCE
+        empty_search = client.post(f"/api/v1/projects/{empty_pid}/search", headers=headers, json={"query": "anything"})
+        assert empty_search.status_code == 200
+        assert empty_search.json()["status"] == "INSUFFICIENT_EVIDENCE"
+
+        empty_impact = client.post(f"/api/v1/projects/{empty_pid}/impact-analyses", headers=headers, json={"change_description": "Update auth"})
+        assert empty_impact.status_code == 200
+        assert empty_impact.json()["status"] == "INSUFFICIENT_EVIDENCE"
+
+        assert client.get(f"/api/v1/projects/{empty_pid}/graph", headers=headers).json()["nodes"] == []
+        assert client.get(f"/api/v1/projects/{empty_pid}/entities", headers=headers).json()["items"] == []
+        assert client.get(f"/api/v1/projects/{empty_pid}/entities/e1/dependencies", headers=headers).json()["root"] is None
+
+        empty_summary = client.get(f"/api/v1/projects/{empty_pid}/summary", headers=headers)
+        assert empty_summary.status_code == 200
+        assert empty_summary.json()["status"] == "INSUFFICIENT_EVIDENCE"
+
+        empty_dict = client.get(f"/api/v1/projects/{empty_pid}/dictionary", headers=headers)
+        assert empty_dict.status_code == 200
+        assert empty_dict.json()["status"] == "INSUFFICIENT_EVIDENCE"
+
+        # Seeded Payments Platform project
+        projects = client.get("/api/v1/projects", headers=headers).json()["items"]
+        pid = next(p["id"] for p in projects if p["name"] == "Payments Platform")
+
+        ov = client.get(f"/api/v1/projects/{pid}/overview", headers=headers)
+        assert ov.status_code == 200
+        assert ov.json()["counts"]["entities"] >= 10
+
+        proj_sum = client.get(f"/api/v1/projects/{pid}/summary", headers=headers)
+        assert proj_sum.status_code == 200
+        assert proj_sum.json()["status"] == "OK"
+        assert len(proj_sum.json()["repositories"]) >= 1
+        assert len(proj_sum.json()["highlights"]["services"]) >= 1
+
+        # Connections
+        assert client.get(f"/api/v1/projects/{pid}/connections", headers=headers).status_code == 200
+        created_conn = client.post(
+            f"/api/v1/projects/{pid}/connections",
+            headers=headers,
+            json={"provider": "github", "name": "Second GitHub"},
+        )
+        assert created_conn.status_code == 201
+        assert client.get(f"/api/v1/projects/{pid}/repositories", headers=headers).status_code == 200
+
+        # Local repository scan with real temporary files
+        repo_dir = Path(tempfile.mkdtemp(prefix="ecip_local_repo_"))
+        (repo_dir / "service.py").write_text("from os import path\ndef handle_order():\n    return True\n", encoding="utf-8")
+        (repo_dir / "client.ts").write_text("export function fetchOrder() { return 1; }\n", encoding="utf-8")
+        (repo_dir / "README.md").write_text("# Demo Service\nHandles order ingestion and client API integration.\n", encoding="utf-8")
+        (repo_dir / "image.png").write_bytes(b"binary")
+
+        bad_scan = client.post(
+            f"/api/v1/projects/{pid}/repositories/scan-local",
+            headers=headers,
+            json={"full_name": "local/bad", "local_path": str(repo_dir / "does-not-exist")},
+        )
+        assert bad_scan.status_code == 400
+
+        scan_res = client.post(
+            f"/api/v1/projects/{pid}/repositories/scan-local",
+            headers=headers,
+            json={"full_name": "local/demo-svc", "local_path": str(repo_dir)},
+        )
+        assert scan_res.status_code == 202
+        assert scan_res.json()["summary"]["files_scanned"] == 3
+        assert scan_res.json()["summary"]["unsupported_files"] == 1
+
+        # Verify summary picks up README excerpt for the scanned repository
+        sum_after_scan = client.get(f"/api/v1/projects/{pid}/summary", headers=headers).json()
+        scanned_repo_sum = next(r for r in sum_after_scan["repositories"] if r["full_name"] == "local/demo-svc")
+        assert scanned_repo_sum["summary_source"] == "readme"
+        assert "order ingestion" in scanned_repo_sum["summary"].lower()
+
+        # Document upload, list, invalid format, and delete
+        bad_doc = client.post(
+            f"/api/v1/projects/{pid}/documents",
+            headers=headers,
+            files={"file": ("malware.exe", b"nope", "application/octet-stream")},
+        )
+        assert bad_doc.status_code == 400
+
+        up_doc = client.post(
+            f"/api/v1/projects/{pid}/documents",
+            headers=headers,
+            files={"file": ("notes.md", b"# Notes\nPayment retry policy details.", "text/markdown")},
+        )
+        assert up_doc.status_code == 201
+        doc_id = up_doc.json()["id"]
+        assert any(d["id"] == doc_id for d in client.get(f"/api/v1/projects/{pid}/documents", headers=headers).json()["items"])
+        assert client.delete(f"/api/v1/documents/{doc_id}", headers=headers).status_code == 200
+        assert client.delete(f"/api/v1/documents/{doc_id}", headers=headers).status_code == 404
+
+        # Graph, Entities, Dependencies, Evidence
+        g = client.get(f"/api/v1/projects/{pid}/graph", headers=headers)
+        assert g.status_code == 200
+        assert len(g.json()["nodes"]) >= 10
+
+        ents = client.get(f"/api/v1/projects/{pid}/entities?entity_type=Service", headers=headers).json()["items"]
+        assert len(ents) >= 1
+        deps = client.get(f"/api/v1/projects/{pid}/entities/{ents[0]['entity_id']}/dependencies?max_depth=2", headers=headers)
+        assert deps.status_code == 200
+
+        assert client.get(f"/api/v1/projects/{pid}/evidence/ev_pay_charge", headers=headers).status_code == 200
+        assert client.get(f"/api/v1/projects/{pid}/evidence/missing-ev", headers=headers).status_code == 404
+
+        # Search (hit + miss)
+        sr = client.post(f"/api/v1/projects/{pid}/search", headers=headers, json={"query": "payments charge"})
+        assert sr.status_code == 200
+        assert sr.json()["status"] == "OK"
+        assert len(sr.json()["chunks"]) >= 1
+
+        sr_empty = client.post(f"/api/v1/projects/{pid}/search", headers=headers, json={"query": "xyznonexistenttoken999"})
+        assert sr_empty.status_code == 200
+        assert sr_empty.json()["status"] == "INSUFFICIENT_EVIDENCE"
+
+        # Impact analysis (resolved + unresolved + explicit target + history)
+        imp = client.post(
+            f"/api/v1/projects/{pid}/impact-analyses",
+            headers=headers,
+            json={"change_description": "Update POST /api/v1/payments/charge"},
+        )
+        assert imp.status_code == 200
+        assert len(imp.json()["impacts"]) >= 1
+
+        imp_target = client.post(
+            f"/api/v1/projects/{pid}/impact-analyses",
+            headers=headers,
+            json={"change_description": "Refactor internals", "target_entity_id": ents[0]["entity_id"]},
+        )
+        assert imp_target.status_code == 200
+
+        imp_miss = client.post(
+            f"/api/v1/projects/{pid}/impact-analyses",
+            headers=headers,
+            json={"change_description": "zzz"},
+        )
+        assert imp_miss.status_code == 200
+        assert imp_miss.json()["status"] == "INSUFFICIENT_EVIDENCE"
+
+        assert len(client.get(f"/api/v1/projects/{pid}/impact-analyses", headers=headers).json()["items"]) >= 3
+
+        # Jobs, Snapshots, Audit
+        assert len(client.get(f"/api/v1/projects/{pid}/jobs", headers=headers).json()["items"]) >= 1
+        assert len(client.get(f"/api/v1/projects/{pid}/graph-versions", headers=headers).json()["items"]) >= 2
+        assert len(client.get("/api/v1/audit-events", headers=headers).json()["items"]) >= 1
+
+        # Cross-tenant isolation: register second org (and test duplicate email)
+        reg2 = client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "other@tenant.local",
+                "password": "password123",
+                "display_name": "Other User",
+                "organization_name": "Other Org",
+            },
+        )
+        assert reg2.status_code == 201
+        dup = client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "other@tenant.local",
+                "password": "password123",
+                "display_name": "Dup",
+                "organization_name": "Dup Org",
+            },
+        )
+        assert dup.status_code == 409
+
+        other_headers = {"Authorization": f"Bearer {reg2.json()['access_token']}"}
+        denied = client.get(f"/api/v1/projects/{pid}/overview", headers=other_headers)
+        assert denied.status_code == 403
+        assert denied.json()["error"]["code"] == "ACCESS_DENIED"
+
+        # MCP lifecycle: create token, list tools, initialize, call all 4 tools, error cases, revoke
+        tok_res = client.post("/api/v1/mcp-tokens", headers=headers, json={"label": "pytest"}).json()
+        mcp_tok = tok_res["token"]
+        mcp_headers = {"Authorization": f"Bearer {mcp_tok}"}
+        assert len(client.get("/api/v1/mcp-tokens", headers=headers).json()["items"]) >= 1
+        assert client.get("/mcp/tools", headers=mcp_headers).status_code == 200
+
+        init_res = client.post("/mcp", headers=mcp_headers, json={"jsonrpc": "2.0", "id": 0, "method": "initialize"})
+        assert init_res.status_code == 200
+        assert init_res.json()["result"]["serverInfo"]["name"] == "ecip-mcp-local"
+
+        tools_res = client.post("/mcp", headers=mcp_headers, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert len(tools_res.json()["result"]["tools"]) == 5
+
+        dict_res = client.get(f"/api/v1/projects/{pid}/dictionary?max_terms=20", headers=headers)
+        assert dict_res.status_code == 200
+        assert dict_res.json()["status"] == "OK"
+
+        for idx, (tool_name, args) in enumerate(
+            [
+                ("search_enterprise_context", {"project_id": pid, "query": "order.created.v1"}),
+                ("get_dependencies", {"project_id": pid, "entity_id": ents[0]["entity_id"]}),
+                ("analyze_change_impact", {"project_id": pid, "change_description": "payments-service"}),
+                ("get_evidence", {"project_id": pid, "evidence_id": "ev_pay_charge"}),
+                ("get_project_dictionary", {"project_id": pid, "max_terms": 20}),
+            ],
+            start=2,
+        ):
+            r = client.post(
+                "/mcp",
+                headers=mcp_headers,
+                json={"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": {"name": tool_name, "arguments": args}},
+            )
+            assert r.status_code == 200
+            assert r.json()["result"]["isError"] is False
+
+        bad_tool = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "drop_db", "arguments": {"project_id": pid}}},
+        )
+        assert bad_tool.status_code == 400
+
+        bad_method = client.post("/mcp", headers=mcp_headers, json={"jsonrpc": "2.0", "id": 10, "method": "unknown/method"})
+        assert bad_method.json()["error"]["code"] == -32601
+
+        assert client.delete(f"/api/v1/mcp-tokens/{tok_res['id']}", headers=headers).status_code == 200
+        revoked_check = client.get("/mcp/tools", headers=mcp_headers)
+        assert revoked_check.status_code == 401

@@ -1,0 +1,25 @@
+server:
+  port: ${ECIP_CONTROL_PLANE_PORT:8080}
+
+spring:
+  application:
+    name: ecip-control-plane
+  datasource:
+    url: ${ECIP_CP_DB_URL:jdbc:h2:file:../../data/ecip_control_plane;MODE=PostgreSQL;AUTO_SERVER=TRUE}
+    username: ${ECIP_CP_DB_USER:sa}
+    password: ${ECIP_CP_DB_PASSWORD:}
+  jpa:
+    hibernate:
+      ddl-auto: update
+    open-in-view: false
+    properties:
+      hibernate:
+        format_sql: false
+
+ecip:
+  mode: local
+  token-secret: ${ECIP_TOKEN_SECRET:ecip-local-dev-secret-change-me-in-prod}
+  token-ttl-seconds: ${ECIP_TOKEN_TTL_SECONDS:86400}
+  auto-seed-demo: ${ECIP_AUTO_SEED_DEMO:true}
+  intelligence-api:
+    base-url: ${ECIP_INTELLIGENCE_API_URL:http://localhost:8000}
