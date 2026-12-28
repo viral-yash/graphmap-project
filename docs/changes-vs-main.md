@@ -1,5 +1,15 @@
 # Shared dev changes since main
 
+## Python class callers and service traces · 2026-12-28 13:40 UTC
+
+Codex 32ba508 on dev 6c9390f against main 709877e.
+
+Class queries now aggregate direct method callers and constructor use in the graph inspector and MCP. Existing qualified Python methods can be queried after restarting the backend. The new parser adds INSTANTIATES and HTTP_CALLS links, follows single inheritance and resolves common typed and factory-provided clients.
+
+Finish any ongoing benchmark on its pinned code and snapshot first. Then restart the API, rebuild the frontend and rescan flagged sources with their original names for parser-local-1.3. No live project was reindexed during development.
+
+Verification passed before and after sync with 21 tests, one Starlette deprecation warning, production frontend build, local health and login, and headless Chromium graph navigation in both directions. Identical 23 backend files from 432d8c9 yielded 302 entities and 455 → 487 relationships. Extra links are inferred. Live Eagle Lens precision remains unmeasured.
+
 ## Indexed SQL graph traversal & MCP parity fix · 2026-12-28 13:25 UTC
 
 Implementation `fc2e6be` on `antigravity` (baseline `dev` `5ca6638`, `main` `709877e`) replaces the `all_edges = self.list_relationships(..., limit=25000)` full-graph cap in `backend/libs/adapters/graph/repository.py` (`LocalGraphRepository.traverse_dependencies`) with **indexed per-node SQL BFS queries** using the existing `idx_gr_src` / `idx_gr_tgt` indexes on a single reused SQLite connection with an in-call entity cache.

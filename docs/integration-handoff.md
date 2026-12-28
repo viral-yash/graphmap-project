@@ -1,5 +1,15 @@
 # Shared integration handoff
 
+## Python class callers and service traces · 2026-12-28 13:40 UTC
+
+Codex 32ba508 on dev 6c9390f against main 709877e.
+
+Codex synchronized the indexed traversal update before implementation. Class roots expand at most 400 same-file members in directed traces, with up to 100 links. Member grouping does not imply every method executes on construction. The linker accepts retained 1.2 facts during incremental upgrades. Compare find_callers on SDPClient and SDPClient.create_request after the experiment.
+
+Scope is static Python. Tests cover constructor assignments, module singletons, super(), overrides, typed constructor injection, FastAPI Depends and simple factories. HTTP inference matches literal requests/httpx URLs on internal hostnames to a unique repository name, verb and exact decorated route. Ambiguous providers, dynamic URLs, runtime DI, multiple inheritance and non-Python workflows need separate validation.
+
+Verification passed before and after sync with 21 tests, one Starlette deprecation warning, production frontend build, local health and login, and headless Chromium graph navigation in both directions. Identical 23 backend files from 432d8c9 yielded 302 entities and 455 → 487 relationships. Extra links are inferred. Live Eagle Lens precision remains unmeasured.
+
 ## Indexed SQL graph traversal & MCP parity fix · 2026-12-28 13:25 UTC
 
 Antigravity implementation `fc2e6be` (baseline `dev` `5ca6638`, `codex` `5ca6638`, `main` `709877e`) replaces the `25,000`-edge cap in `LocalGraphRepository.traverse_dependencies` (`backend/libs/adapters/graph/repository.py`) with indexed per-node SQL BFS queries on a single SQLite connection with per-call entity caching.
