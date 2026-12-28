@@ -64,6 +64,8 @@ class RelationshipType(str, Enum):
     CONTAINS = "CONTAINS"
     IMPLEMENTS = "IMPLEMENTS"
     CALLS = "CALLS"
+    INSTANTIATES = "INSTANTIATES"
+    HTTP_CALLS = "HTTP_CALLS"
     DEPENDS_ON = "DEPENDS_ON"
     PUBLISHES = "PUBLISHES"
     CONSUMES = "CONSUMES"
@@ -116,6 +118,8 @@ DEPENDENCY_TRAVERSAL_ALLOWLIST: FrozenSet[str] = frozenset({
     RelationshipType.CONTAINS.value,
     RelationshipType.IMPLEMENTS.value,
     RelationshipType.CALLS.value,
+    RelationshipType.INSTANTIATES.value,
+    RelationshipType.HTTP_CALLS.value,
     RelationshipType.DEPENDS_ON.value,
     RelationshipType.PUBLISHES.value,
     RelationshipType.CONSUMES.value,

@@ -15,6 +15,7 @@ from typing import Any, Optional
 
 from app.core.config import DEFAULT_MAX_DEPTH, IMPACT_MAX_DEPTH, MAX_GRAPH_EDGES, MAX_GRAPH_NODES
 from app.db.database import connect_db
+from app.services.flow import trace_flow
 from app.services.stores import get_active_snapshot_id, graph_repo, vector_repo
 from libs.adapters.vector.repository import is_test_path, query_asks_for_tests
 from libs.contracts.models import utc_now_iso
@@ -32,6 +33,8 @@ _NL_STOPWORDS = frozenset({
 
 _FLOW_REL_PRIORITY = {
     "CALLS": 0,
+    "HTTP_CALLS": 0,
+    "INSTANTIATES": 1,
     "IMPLEMENTS": 1,
     "PUBLISHES": 2,
     "CONSUMES": 2,
@@ -43,7 +46,7 @@ _FLOW_REL_PRIORITY = {
 }
 
 _CALLER_REL_TYPES = frozenset({
-    "CALLS", "DEPENDS_ON", "REFERENCES", "IMPLEMENTS", "TESTS",
+    "CALLS", "HTTP_CALLS", "INSTANTIATES", "DEPENDS_ON", "REFERENCES", "IMPLEMENTS", "TESTS",
 })
 
 
@@ -891,6 +894,27 @@ def find_callers(
         return {"status": "INSUFFICIENT_EVIDENCE", "target": target, "direct_callers": [], "indirect_callers": []}
 
     depth_cap = min(max(max_depth, 1), 4) if include_indirect else 1
+    if root["entity_type"] == "Class":
+        flow = trace_flow((tenant_id, project_id, snapshot_id), root["entity_id"], depth_cap, True)
+        callers = {}
+        for step in flow["steps"]:
+            caller = step["path"][0]
+            item = callers.setdefault(caller, {
+                "from": step["names"][0], "id": caller, "hop": step["depth"],
+                "rel": step["relation"], "status": step["status"], "via": [],
+            })
+            item["via"].append(" -> ".join(step["names"]))
+        direct = [c for c in callers.values() if c["hop"] == 1]
+        indirect = [c for c in callers.values() if c["hop"] > 1]
+        limit = max(1, max_results)
+        payload = {"status": "OK", "target": _compact_entity(root),
+                   "total_callers": len(callers), "direct_callers": direct[:limit],
+                   "indirect_callers": indirect[:max(0, limit-len(direct))],
+                   "truncated": flow["truncated"] or len(callers) > limit}
+        if not callers:
+            payload["coverage_note"] = "No indexed constructor or member callers. Dynamic uses may be missing."
+        return _trim_to_token_budget(payload, ["direct_callers", "indirect_callers"], max_tokens)
+
     trav = graph_repo.traverse_dependencies(
         tenant_id=tenant_id,
         project_id=project_id,
@@ -985,6 +1009,23 @@ def trace_execution_flow(
         return {"status": "INSUFFICIENT_EVIDENCE", "start": start, "flows": []}
 
     dir_norm = direction if direction in ("outbound", "inbound", "both") else "outbound"
+    if root["entity_type"] == "Class":
+        paths = []
+        truncated = False
+        for incoming in ([True, False] if dir_norm == "both" else [dir_norm == "inbound"]):
+            trace = trace_flow((tenant_id, project_id, snapshot_id), root["entity_id"],
+                               min(max(max_depth, 1), 5), incoming)
+            truncated |= trace["truncated"]
+            paths.extend({"depth": step["depth"], "chain": " -> ".join(step["names"]),
+                          "relation": step["relation"], "status": step["status"]}
+                         for step in trace["steps"])
+        limit = max(1, max_paths)
+        payload = {"status": "OK", "start": _compact_entity(root), "direction": dir_norm,
+                   "flows": paths[:limit], "truncated": truncated or len(paths) > limit}
+        if not paths:
+            payload["coverage_note"] = "No indexed class paths. Dynamic uses may be missing."
+        return _trim_to_token_budget(payload, ["flows"], max_tokens)
+
     trav = graph_repo.traverse_dependencies(
         tenant_id=tenant_id,
         project_id=project_id,

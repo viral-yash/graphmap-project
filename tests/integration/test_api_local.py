@@ -468,7 +468,9 @@ def test_cross_repo_call_sites_and_rescans(tmp_path):
 
         flow = trace("submit")
         assert flow["steps"][-1]["names"] == ["submit", "Client.send", "Client.persist"]
-        assert sorted(ev["locator"]["line_start"] for ev in flow["evidence"].values()) == [2, 4, 5]
+        assert sorted(ev["locator"]["line_start"] for ev in flow["evidence"].values()) == [2, 3, 4, 5]
+        assert any(s["relation"] == "INSTANTIATES" and s["names"] == ["submit", "Client"]
+                   for s in flow["steps"])
         callers = trace("Client.persist", True)["steps"]
         assert flow["steps"][-1]["names"] in [step["names"] for step in callers]
         assert trace("Service.run")["steps"][0]["names"] == ["Service.run", "Client.send"]
@@ -512,3 +514,94 @@ def test_snapshot_counts_and_mixed_parser_versions(tmp_path):
         refreshed = client.get(base + "/overview", headers=headers).json()
         assert not refreshed["stale_repositories"]
         assert refreshed["counts"]["entities"] == overview["counts"]["entities"]
+
+
+def test_class_callers_and_injected_factory(tmp_path):
+    import json
+    (tmp_path / "provider.py").write_text(
+        "class Base:\n    def send(self): pass\n"
+        "class Client(Base):\n    def run(self): super().send()\n"
+        "class Override(Base):\n    def send(self): pass\n"
+        "def provide(): return Client()\n", encoding="utf-8")
+    (tmp_path / "consumer.py").write_text(
+        "from provider import Client, Override, provide\nfrom fastapi import Depends\n"
+        "def submit(service=Depends(provide)): service.send()\n"
+        "def use_factory(): provide().run()\n"
+        "class Job:\n    def __init__(self, api: Client): self.api = api\n"
+        "    def execute(self): self.api.run()\n"
+        "def custom(): Override().send()\n"
+        "def unknown(api): api.send()\n", encoding="utf-8")
+    with TestClient(app) as client:
+        base, headers, scan = _scan_project(client, "Class callers")
+        scan(tmp_path)
+        graph = client.get(base + "/graph", headers=headers).json()
+        names = {n["entity_id"]: n["display_name"] for n in graph["nodes"]}
+        calls = {(names[e["source_entity_id"]], names[e["target_entity_id"]])
+                 for e in graph["edges"] if e["relationship_type"] == "CALLS"}
+        assert {("submit", "Base.send"), ("submit", "provide"), ("Client.run", "Base.send"),
+                ("use_factory", "Client.run"), ("Job.execute", "Client.run"),
+                ("custom", "Override.send")} <= calls
+        assert ("custom", "Base.send") not in calls
+        assert not any(a == "unknown" for a, _ in calls)
+
+        def invoke(tool, **args):
+            res = client.post("/mcp", headers=headers, json={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": tool, "arguments": {"project_id": base.split("/")[-1], **args}},
+            })
+            return json.loads(res.json()["result"]["content"][0]["text"])
+
+        callers = invoke("find_callers", target="Client")
+        assert callers["target"]["name"] == "Client"
+        assert {c["from"] for c in callers["direct_callers"]} == {"provide", "Job.execute", "use_factory"}
+        assert any(c["rel"] == "INSTANTIATES" for c in callers["direct_callers"])
+        trace = invoke("trace_execution_flow", start="Client")
+        assert any(f["chain"] == "Client.run -> Base.send" for f in trace["flows"])
+
+
+def test_static_http_route_across_services(tmp_path):
+    checkout, billing = tmp_path / "checkout", tmp_path / "billing"
+    checkout.mkdir()
+    billing.mkdir()
+    (checkout / "client.py").write_text(
+        "import requests as r\n"
+        "def order(): r.post('https://billing.internal/charge')\n"
+        "def other(): r.post('https://billing.invalid/charge')\n"
+        "def wrong(): r.get('https://billing.internal/charge')\n", encoding="utf-8")
+    (billing / "service.py").write_text(
+        "@app.post('/charge')\ndef charge(): save()\ndef save(): pass\n", encoding="utf-8")
+    with TestClient(app) as client:
+        base, headers, scan = _scan_project(client, "HTTP service calls")
+        scan(checkout)
+        scan(billing)
+        graph = client.get(base + "/graph", headers=headers).json()
+        ids = {n["display_name"]: n["entity_id"] for n in graph["nodes"]}
+        http = [e for e in graph["edges"] if e["relationship_type"] == "HTTP_CALLS"]
+        assert len(http) == 1 and http[0]["source_entity_id"] == ids["order"]
+        flow = client.get(f"{base}/entities/{ids['order']}/flow", headers=headers).json()
+        assert flow["steps"][-1]["names"] == ["order", "charge", "save"]
+        assert flow["steps"][0]["status"] == "INFERRED"
+        (billing / "another.py").write_text("@app.post('/charge')\ndef duplicate(): pass\n", encoding="utf-8")
+        scan(billing)
+        assert not client.get(f"{base}/entities/{ids['order']}/flow", headers=headers).json()["steps"]
+
+
+def test_class_flow_separates_modules_and_counts_singletons(tmp_path):
+    for name in ("alpha", "beta"):
+        (tmp_path / f"{name}.py").write_text(
+            "class Adapter:\n    def run(self): pass\n"
+            "client = Adapter()\n"
+            f"def {name}(): client.run()\n"
+            "def shadow(client): client.run()\n", encoding="utf-8")
+    with TestClient(app) as client:
+        base, headers, scan = _scan_project(client, "Scoped callers")
+        scan(tmp_path)
+        nodes = client.get(base + "/graph", headers=headers).json()["nodes"]
+        root = next(n for n in nodes if n["display_name"] == "Adapter"
+                    and n["attributes"]["path"] == "alpha.py")
+        result = client.get(f"{base}/entities/{root['entity_id']}/flow?incoming=true",
+                            headers=headers).json()
+        assert {(s["relation"], tuple(s["names"])) for s in result["steps"]} == {
+            ("INSTANTIATES", ("alpha.py", "Adapter")),
+            ("CALLS", ("alpha", "Adapter.run")),
+        }

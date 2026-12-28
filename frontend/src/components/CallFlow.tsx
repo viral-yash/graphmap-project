@@ -34,7 +34,7 @@ export function CallFlow({ project, entity }: { project: string; entity: string 
       <div style={{ maxHeight: 300, overflowY: 'auto' }}>
         {flow.steps.map((step, index) => <article key={index} style={{ marginBottom: 12 }}>
           <strong>{step.names.join(' → ')}</strong>
-          <div className="muted">{step.relation === 'IMPLEMENTS' ? 'Endpoint handler' : 'Call'} · {step.status}</div>
+          <div className="muted">{({ IMPLEMENTS: 'Endpoint handler', HTTP_CALLS: 'HTTP request', INSTANTIATES: 'Constructor' } as Record<string, string>)[step.relation] || 'Call'} · {step.status}</div>
           {step.evidence_ids.slice(0, 3).map(id => {
             const loc = flow.evidence[id]?.locator;
             return loc?.path && <div key={id}><code>{loc.repository}/{loc.path}:{loc.line_start}</code></div>;

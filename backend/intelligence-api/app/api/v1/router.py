@@ -587,21 +587,20 @@ def scan_local_repository(
             )
         scope = (ctx.tenant_id, project_id, snap_id)
         new_edges = len(batch_edges)
-        for edge in calls.resolve(conn, scope, commit_sha, now):
-            add_edge(edge)
-            if edge["source_resource_id"] == repo_id:
-                new_edges += 1
-        if batch_edges:
-            conn.executemany(
-                """INSERT OR REPLACE INTO graph_relationships (
+        insert_edges = """INSERT OR REPLACE INTO graph_relationships (
                        relationship_id, tenant_id, project_id, graph_version_id,
                        source_entity_id, target_entity_id, relationship_type,
                        verification_status, evidence_ids_json, source_resource_id,
                        extractor_name, extractor_version, source_version,
                        observed_at, last_verified_at, confidence
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                batch_edges,
-            )
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+        conn.executemany(insert_edges, batch_edges)
+        batch_edges.clear()
+        for edge in calls.resolve(conn, scope, commit_sha, now):
+            add_edge(edge)
+            if edge["source_resource_id"] == repo_id:
+                new_edges += 1
+        conn.executemany(insert_edges, batch_edges)
         if batch_chunks:
             conn.executemany(
                 """INSERT OR REPLACE INTO vector_chunks (
