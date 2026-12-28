@@ -1,5 +1,15 @@
 # Shared dev changes since main
 
+## Graph totals and Python call paths · 2026-12-28 13:07 UTC
+
+Codex 14df125, integrated at fa2be54 with dev 6b87745 against main 709877e.
+
+Overview and summary now count the entire active graph and report languages across all indexed files. Graph Explorer filters by symbol or file and flags partial results. Select a function or endpoint to inspect static call paths and callers with source locations.
+
+Restart the API to initialize the local python_facts table. Rebuild the frontend and rescan each flagged repository using its existing name. Parser-local-1.2 rebuilds Python links from indexed modules across the project. Historical snapshots remain unchanged. Rescanning replaces the named source, so use the correct complete directory. Confirm any scan warnings before relying on the results.
+
+Validation passed with 18 tests and one Starlette deprecation warning, production build, API health, login and headless Chromium checks for language totals, filtered graph selection, forward paths, source lines and incoming endpoint handlers. Scanning identical 23 backend files from 432d8c9 produced 302 entities both times and 312 → 455 relationships. Additional edges are inferred, with precision unmeasured.
+
 ## MCP & retrieval intelligence (P0/P1 + P2 scaffold) · 2026-12-28 13:06 UTC
 
 Implementation `33bfd3a` on `antigravity` (baseline `dev` `432d8c9`, `main` `709877e`) upgrades MCP retrieval intelligence to `serverInfo.version: 1.2.0` (`10` read-only tools):

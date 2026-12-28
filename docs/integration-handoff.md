@@ -1,5 +1,15 @@
 # Shared integration handoff
 
+## Graph totals and Python call paths · 2026-12-28 13:07 UTC
+
+Codex 14df125, integrated at fa2be54 with dev 6b87745 against main 709877e.
+
+Codex resolved the summary_service.py overlap with dev 6b87745 by keeping Antigravity's repository roles and breakdowns alongside complete language and parser counts. MCP, ranking and embeddings match dev. GET /api/v1/projects/{project_id}/entities/{entity_id}/flow supports incoming=true and depth 1–6 with at most 100 directed links and three displayed citations per link.
+
+Python links use imports, package roots, annotated arguments, self methods and simple constructor assignments. Ambiguous providers are skipped. These paths cannot establish runtime order, dynamic dispatch, messaging or arbitrary service boundaries. Check all nine Eagle Lens repositories after a local rescan. No live data was changed.
+
+Validation passed with 18 tests and one Starlette deprecation warning, production build, API health, login and headless Chromium checks for language totals, filtered graph selection, forward paths, source lines and incoming endpoint handlers. Scanning identical 23 backend files from 432d8c9 produced 302 entities both times and 312 → 455 relationships. Additional edges are inferred, with precision unmeasured.
+
 ## MCP & retrieval intelligence (P0/P1 + P2 scaffold) · 2026-12-28 13:06 UTC
 
 Antigravity implementation `33bfd3a` (baseline `dev` `432d8c9`, `codex` `bd98194`, `main` `709877e`) adds:
