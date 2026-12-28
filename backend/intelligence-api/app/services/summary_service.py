@@ -85,17 +85,90 @@ def generate_project_summary(tenant_id: str, project_id: str) -> dict[str, Any]:
             "evidence_ids": [],
         }
 
-    entities = graph_repo.list_entities(tenant_id, project_id, snapshot_id, limit=500)
-    edges = graph_repo.list_relationships(tenant_id, project_id, snapshot_id, limit=1000)
+    # Exact counts via SQL aggregation (no 500-entity / 1,000-edge cap!)
+    with connect_db() as conn:
+        total_entities = int(conn.execute(
+            "SELECT COUNT(*) FROM graph_entities WHERE tenant_id=? AND project_id=? AND graph_version_id=?",
+            (tenant_id, project_id, snapshot_id),
+        ).fetchone()[0])
+        total_edges = int(conn.execute(
+            "SELECT COUNT(*) FROM graph_relationships WHERE tenant_id=? AND project_id=? AND graph_version_id=?",
+            (tenant_id, project_id, snapshot_id),
+        ).fetchone()[0])
+        rel_type_rows = conn.execute(
+            """SELECT relationship_type, COUNT(*) AS cnt
+               FROM graph_relationships
+               WHERE tenant_id=? AND project_id=? AND graph_version_id=?
+               GROUP BY relationship_type ORDER BY cnt DESC""",
+            (tenant_id, project_id, snapshot_id),
+        ).fetchall()
+        repo_entity_rows = conn.execute(
+            """SELECT source_resource_id, entity_type, COUNT(*) AS cnt
+               FROM graph_entities
+               WHERE tenant_id=? AND project_id=? AND graph_version_id=?
+               GROUP BY source_resource_id, entity_type""",
+            (tenant_id, project_id, snapshot_id),
+        ).fetchall()
+        repo_edge_rows = conn.execute(
+            """SELECT source_resource_id, COUNT(*) AS cnt
+               FROM graph_relationships
+               WHERE tenant_id=? AND project_id=? AND graph_version_id=? AND relationship_type != 'CONTAINS'
+               GROUP BY source_resource_id""",
+            (tenant_id, project_id, snapshot_id),
+        ).fetchall()
+        file_lang_rows = conn.execute(
+            """SELECT source_resource_id, json_extract(attributes_json, '$.language') AS lang, COUNT(*) AS cnt
+               FROM graph_entities
+               WHERE tenant_id=? AND project_id=? AND graph_version_id=? AND entity_type='File'
+               GROUP BY source_resource_id, lang""",
+            (tenant_id, project_id, snapshot_id),
+        ).fetchall()
 
-    # Language breakdown from entity attributes
+    entities = graph_repo.list_entities(tenant_id, project_id, snapshot_id, limit=2000)
+
     lang_counts: Counter[str] = Counter()
+    repo_lang_map: dict[str, Counter[str]] = {}
+    for flr in file_lang_rows:
+        lang = flr["lang"]
+        if not lang:
+            continue
+        cnt = int(flr["cnt"])
+        lang_counts[str(lang)] += cnt
+        repo_lang_map.setdefault(flr["source_resource_id"], Counter())[str(lang)] += cnt
+
+    repo_type_counts: dict[str, dict[str, int]] = {}
+    repo_total_counts: Counter[str] = Counter()
+    for rer in repo_entity_rows:
+        rid = rer["source_resource_id"]
+        cnt = int(rer["cnt"])
+        repo_type_counts.setdefault(rid, {})[rer["entity_type"]] = cnt
+        repo_total_counts[rid] += cnt
+
+    repo_dep_edges = {r["source_resource_id"]: int(r["cnt"]) for r in repo_edge_rows}
+
     by_type: dict[str, list[dict[str, Any]]] = {}
     for ent in entities:
         by_type.setdefault(ent["entity_type"], []).append(ent)
-        lang = ent.get("attributes", {}).get("language")
-        if lang and ent["entity_type"] == "File":
-            lang_counts[str(lang)] += 1
+
+    def _classify_repo_role(full_name: str, langs: Counter[str], tcounts: dict[str, int]) -> str:
+        low = full_name.lower()
+        if any(k in low for k in ("frontend", "web", "ui", "portal", "dashboard")):
+            return "frontend"
+        if any(k in low for k in ("infra", "iac", "cdk", "terraform", "k8s", "helm")):
+            return "infrastructure"
+        if any(k in low for k in ("chat", "bot", "forecast", "ai-", "ml", "recommend", "llm")):
+            return "ai_ml_service"
+        if any(k in low for k in ("worker", "ingest", "pipeline", "etl", "batch")):
+            return "worker"
+        if any(k in low for k in ("lib", "common", "shared", "sdk", "util")):
+            return "shared_library"
+        if tcounts.get("Endpoint", 0) > 0 or any(k in low for k in ("backend", "api", "service", "server")):
+            return "backend_api"
+        if langs.get("typescript", 0) + langs.get("javascript", 0) > langs.get("python", 0) + langs.get("java", 0):
+            return "frontend_or_node"
+        if tcounts.get("Test", 0) > tcounts.get("Function", 0) and tcounts.get("Test", 0) > 0:
+            return "tests"
+        return "service"
 
     # Gather README / doc excerpts per repository/source
     readme_by_repo: dict[str, tuple[str, str]] = {}  # resource_id -> (excerpt, evidence_id)
@@ -122,16 +195,19 @@ def generate_project_summary(tenant_id: str, project_id: str) -> dict[str, Any]:
         files_scanned += int(s.get("files_scanned", 0))
         unsupported_files += int(s.get("unsupported_files", 0))
 
-    # Build per-repository summaries
+    # Build per-repository summaries with exact counts & architectural roles
     repo_summaries: list[dict[str, Any]] = []
     for repo in repo_rows:
         rid = repo["id"]
         repo_ents = [e for e in entities if e.get("source_resource_id") == rid]
-        repo_langs = Counter(
-            str(e.get("attributes", {}).get("language"))
+        repo_langs = repo_lang_map.get(rid, Counter())
+        tcounts = repo_type_counts.get(rid, {})
+        role = _classify_repo_role(repo["full_name"], repo_langs, tcounts)
+        entrypoints = [
+            e["display_name"]
             for e in repo_ents
-            if e["entity_type"] == "File" and e.get("attributes", {}).get("language")
-        )
+            if e["entity_type"] in ("Endpoint", "Event", "Service")
+        ][:6]
         key_symbols = [
             e["display_name"]
             for e in repo_ents
@@ -141,25 +217,30 @@ def generate_project_summary(tenant_id: str, project_id: str) -> dict[str, Any]:
             key_symbols = [e["display_name"] for e in repo_ents if e["entity_type"] == "Function"][:6]
 
         readme_info = readme_by_repo.get(rid)
+        exact_ent_count = repo_total_counts.get(rid, len(repo_ents))
         if readme_info:
             desc, ev_id = readme_info
             used_evidence_ids.append(ev_id)
             source = "readme"
         elif key_symbols:
-            desc = f"Contains {len(repo_ents)} indexed entities including: {', '.join(key_symbols[:4])}."
+            desc = f"Role: {role.replace('_', ' ')}. Contains {exact_ent_count} indexed entities including: {', '.join(key_symbols[:4])}."
             source = "static_analysis"
         else:
-            desc = "Repository is registered, with limited parsed symbol metadata."
+            desc = f"Repository registered ({exact_ent_count} indexed entities) with limited parsed symbol metadata."
             source = "metadata"
 
         repo_summaries.append(
             {
                 "id": rid,
                 "full_name": repo["full_name"],
+                "role": role,
                 "default_branch": repo["default_branch"],
                 "last_commit_sha": repo["last_commit_sha"],
                 "languages": [l for l, _ in repo_langs.most_common(4)],
-                "entity_count": len(repo_ents),
+                "entity_count": exact_ent_count,
+                "file_count": tcounts.get("File", 0),
+                "dependency_edges": repo_dep_edges.get(rid, 0),
+                "entrypoints": entrypoints,
                 "summary": desc,
                 "summary_source": source,
                 "key_symbols": key_symbols,
@@ -175,7 +256,7 @@ def generate_project_summary(tenant_id: str, project_id: str) -> dict[str, Any]:
         lang_phrase = f" written primarily in {', '.join(top_langs)}" if top_langs else ""
         overview_parts.append(
             f"It indexes {len(repo_summaries)} repositor{'y' if len(repo_summaries) == 1 else 'ies'}{lang_phrase}, "
-            f"mapping {len(entities)} canonical entities and {len(edges)} relationships."
+            f"mapping {total_entities} canonical entities and {total_edges} relationships."
         )
     if doc_excerpts:
         doc_name, doc_text, doc_ev = doc_excerpts[0]
@@ -197,7 +278,12 @@ def generate_project_summary(tenant_id: str, project_id: str) -> dict[str, Any]:
         "project_name": proj["name"],
         "graph_version_id": snapshot_id,
         "status": "OK",
-        "overview": " ".join(overview_parts) or f"{proj['name']} contains {len(entities)} indexed entities.",
+        "overview": " ".join(overview_parts) or f"{proj['name']} contains {total_entities} indexed entities.",
+        "totals": {
+            "entities": total_entities,
+            "relationships": total_edges,
+            "relationship_breakdown": {r["relationship_type"]: int(r["cnt"]) for r in rel_type_rows},
+        },
         "languages": [{"language": l, "files": c} for l, c in lang_counts.most_common(8)],
         "repositories": repo_summaries,
         "documents": [dict(d) for d in doc_rows],
@@ -215,6 +301,40 @@ def generate_project_summary(tenant_id: str, project_id: str) -> dict[str, Any]:
             "gaps": gaps,
         },
         "evidence_ids": list(dict.fromkeys(used_evidence_ids)),
+    }
+
+
+def generate_compact_architecture_summary(
+    tenant_id: str,
+    project_id: str,
+    max_repos: int = 20,
+) -> dict[str, Any]:
+    """Token-efficient repository-level architecture summary for MCP agents."""
+    full = generate_project_summary(tenant_id, project_id)
+    if full.get("status") != "OK":
+        return {"status": full.get("status", "INSUFFICIENT_EVIDENCE"), "project": full.get("project_name"), "repos": []}
+    compact_repos = []
+    for r in full.get("repositories", [])[:max_repos]:
+        entry: dict[str, Any] = {
+            "repo": r["full_name"],
+            "role": r.get("role", "service"),
+            "files": r.get("file_count", 0),
+            "entities": r.get("entity_count", 0),
+            "deps": r.get("dependency_edges", 0),
+        }
+        if r.get("languages"):
+            entry["langs"] = r["languages"][:3]
+        if r.get("entrypoints"):
+            entry["entrypoints"] = r["entrypoints"][:4]
+        elif r.get("key_symbols"):
+            entry["symbols"] = r["key_symbols"][:4]
+        compact_repos.append(entry)
+    return {
+        "status": "OK",
+        "project": full["project_name"],
+        "totals": full.get("totals", {}),
+        "langs": [f"{l['language']}:{l['files']}" for l in full.get("languages", [])[:6]],
+        "repos": compact_repos,
     }
 
 

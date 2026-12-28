@@ -16,6 +16,29 @@ from typing import Any, Optional
 
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_./:-]+")
+_TEST_QUERY_TERMS = frozenset({
+    "test", "tests", "testing", "pytest", "unittest", "junit", "jest", "vitest",
+    "spec", "specs", "mock", "mocks", "mocking", "fixture", "fixtures", "assert",
+})
+_TEST_PATH_RE = re.compile(
+    r"(^|/)(tests?|__tests__|specs?|test[-_][^/]*)(/|$)|"
+    r"(^|/)test_[^/]+\.py$|"
+    r"[^/]+_test\.py$|"
+    r"[^/]+\.(test|spec)\.[jt]sx?$|"
+    r"[^/]+Test\.java$",
+    re.IGNORECASE,
+)
+
+
+def is_test_path(file_path: Optional[str]) -> bool:
+    if not file_path:
+        return False
+    return bool(_TEST_PATH_RE.search(file_path.replace("\\", "/")))
+
+
+def query_asks_for_tests(query: str) -> bool:
+    tokens = set(re.findall(r"[a-zA-Z0-9_]+", (query or "").lower()))
+    return bool(tokens & _TEST_QUERY_TERMS)
 
 
 def _tokenize(text: str) -> list[str]:
@@ -43,6 +66,8 @@ class VectorRepository(ABC):
         source_types: Optional[list[str]] = None,
         limit: int = 20,
         dedupe_by_file: bool = False,
+        prefer_impl: bool = True,
+        include_tests: bool = True,
     ) -> list[dict[str, Any]]: ...
 
     @abstractmethod
@@ -150,6 +175,8 @@ class LocalVectorRepository(VectorRepository):
         source_types: Optional[list[str]] = None,
         limit: int = 20,
         dedupe_by_file: bool = False,
+        prefer_impl: bool = True,
+        include_tests: bool = True,
     ) -> list[dict[str, Any]]:
         sql = """
             SELECT * FROM vector_chunks
@@ -164,6 +191,7 @@ class LocalVectorRepository(VectorRepository):
         q_lower = query.strip().lower()
         q_tokens = _tokenize(query)
         q_counts = Counter(q_tokens)
+        wants_tests = query_asks_for_tests(query)
 
         # Fast SQL candidate pre-filter avoids tokenizing 25K+ unrelated chunks in Python
         filter_terms = list(dict.fromkeys([t for t in q_tokens if len(t) >= 3]))[:12]
@@ -180,6 +208,11 @@ class LocalVectorRepository(VectorRepository):
 
         if not rows:
             return []
+
+        if not include_tests:
+            rows = [r for r in rows if not is_test_path(r["file_path"])]
+            if not rows:
+                return []
 
         docs_tokens = []
         df: Counter[str] = Counter()
@@ -232,9 +265,18 @@ class LocalVectorRepository(VectorRepository):
                 if q_lower in r["text"].lower():
                     exact_boost += 0.25
 
-            score = round(min(cosine + exact_boost, 1.0), 4)
-            if score <= 0.0 and q_lower:
+            raw_score = min(cosine + exact_boost, 1.0)
+            if raw_score <= 0.0 and q_lower:
                 continue
+
+            is_test = is_test_path(r["file_path"])
+            if prefer_impl and is_test and not wants_tests:
+                # Keep test files retrievable, but consistently rank implementation files first
+                raw_score *= 0.72
+            elif prefer_impl and not is_test and not wants_tests:
+                raw_score = min(raw_score * 1.05, 1.0)
+
+            score = round(raw_score, 4)
 
             scored.append(
                 {
@@ -251,6 +293,7 @@ class LocalVectorRepository(VectorRepository):
                     "source_version": r["source_version"],
                     "evidence_id": r["evidence_id"],
                     "excerpt": r["text"][:600],
+                    "is_test": is_test,
                     "metadata": json.loads(r["metadata_json"] or "{}"),
                 }
             )
