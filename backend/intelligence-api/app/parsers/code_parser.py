@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from app.parsers.python_calls import PythonCalls
 from app.core.config import PARSER_BUNDLE_VERSION
 from libs.contracts.models import utc_now_iso
 from libs.ontology.schema import EntityType, RelationshipType, VerificationStatus, make_canonical_key
@@ -51,6 +52,7 @@ def parse_python_file(
     rel_path: str,
     content: str,
     commit_sha: str,
+    calls: PythonCalls | None = None,
 ) -> dict[str, Any]:
     entities: list[dict[str, Any]] = []
     relationships: list[dict[str, Any]] = []
@@ -103,6 +105,7 @@ def parse_python_file(
     is_test_file = "test" in Path(rel_path).name.lower()
 
     # ast.walk visits parents before children, including through control-flow blocks.
+    symbols = {}
     scopes = {tree: ""}
     modules: dict[str, None] = {}
     for node in ast.walk(tree):
@@ -123,6 +126,7 @@ def parse_python_file(
             )
             sym_key = make_canonical_key(tenant_id, "github", kind, f"{repo_id}:{rel_path}:{scope}")
             sym_id = _stable_id("ent", sym_key)
+            symbols[node] = sym_id
             line_start = getattr(node, "lineno", 1)
             line_end = getattr(node, "end_lineno", line_start)
             excerpt = "\n".join(lines[max(line_start - 1, 0):min(line_end, line_start + 25)])
@@ -241,6 +245,9 @@ def parse_python_file(
                                     "confidence": 1.0,
                                 })
 
+
+    if calls is not None:
+        calls.collect(rel_path, tree, symbols, relationships)
 
     for module in modules:
         mod_key = make_canonical_key(tenant_id, "github", "package", module)

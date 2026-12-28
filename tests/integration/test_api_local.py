@@ -324,3 +324,35 @@ def test_python_scan_preserves_method_scopes_and_imports(tmp_path):
         graph = client.get(f"{base}/graph", headers=headers).json()
         names = {node["display_name"] for node in graph["nodes"]}
         assert {"Card.pay", "Cash.pay", "json", "os", "pathlib"} <= names
+
+
+def test_scan_resolves_direct_python_calls(tmp_path):
+    (tmp_path / "billing").mkdir()
+    (tmp_path / "billing/checkout.py").write_text(
+        "from .fees import charge as pay\nimport billing.fees as fees\n"
+        "def submit():\n    pay()\n    pay()\n"
+        "async def checkout():\n    submit()\n    fees.charge()\n"
+        "def callback(pay):\n    pay()\n"
+        "def unknown(obj):\n    obj.charge()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "billing/fees.py").write_text("def charge(): pass\n", encoding="utf-8")
+    with TestClient(app) as client:
+        headers = _login_demo(client)
+        workspace = client.get("/api/v1/workspaces", headers=headers).json()["items"][0]
+        project = client.post("/api/v1/projects", headers=headers, json={
+            "workspace_id": workspace["id"], "name": "Call graph",
+        }).json()
+        base = f"/api/v1/projects/{project['id']}"
+        scan = client.post(f"{base}/repositories/scan-local", headers=headers, json={
+            "full_name": "local/billing", "local_path": str(tmp_path),
+        })
+        assert scan.json()["status"] == "COMPLETED"
+        graph = client.get(f"{base}/graph", headers=headers).json()
+        names = {node["entity_id"]: node["display_name"] for node in graph["nodes"]}
+        calls = [edge for edge in graph["edges"] if edge["relationship_type"] == "CALLS"]
+        assert len(calls) == 3
+        assert {(names[e["source_entity_id"]], names[e["target_entity_id"]]) for e in calls} == {
+            ("checkout", "submit"), ("checkout", "charge"), ("submit", "charge"),
+        }
+        assert all(e["verification_status"] == "INFERRED" and e["evidence_ids"] for e in calls)

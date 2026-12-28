@@ -30,4 +30,4 @@ OBJECT_STORE_BACKEND = os.getenv("ECIP_OBJECT_BACKEND", "local")
 AUTO_SEED_DEMO = os.getenv("ECIP_AUTO_SEED_DEMO", "true").lower() == "true"
 
 API_VERSION = "1.0.0"
-PARSER_BUNDLE_VERSION = "parser-local-1.0"
+PARSER_BUNDLE_VERSION = "parser-local-1.1"

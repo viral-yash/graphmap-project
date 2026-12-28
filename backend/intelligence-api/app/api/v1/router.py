@@ -22,6 +22,7 @@ from app.core.security import (
     verify_password,
 )
 from app.db.database import connect_db
+from app.parsers.python_calls import PythonCalls
 from app.parsers.code_parser import (
     SUPPORTED_EXTENSIONS,
     parse_document_content,
@@ -482,6 +483,17 @@ def scan_local_repository(
     batch_chunks: list[tuple] = []
     batch_evidence: list[tuple] = []
 
+    def add_edge(edge):
+        batch_edges.append((
+            edge["relationship_id"], edge["tenant_id"], edge["project_id"], edge["graph_version_id"],
+            edge["source_entity_id"], edge["target_entity_id"], edge["relationship_type"],
+            edge["verification_status"], json.dumps(edge.get("evidence_ids", [])),
+            edge.get("source_resource_id"), edge.get("extractor_name"), edge.get("extractor_version"),
+            edge.get("source_version"), edge.get("observed_at"), edge.get("last_verified_at"),
+            edge.get("confidence"),
+        ))
+
+    calls = PythonCalls()
     for fpath in target.rglob("*"):
         if fpath.is_dir():
             continue
@@ -503,6 +515,7 @@ def scan_local_repository(
         files_scanned += 1
         if lang == "python":
             res = parse_python_file(
+                calls=calls,
                 tenant_id=ctx.tenant_id, project_id=project_id, graph_version_id=snap_id,
                 repo_id=repo_id, repo_name=req.full_name, rel_path=rel, content=content, commit_sha=commit_sha,
             )
@@ -524,14 +537,7 @@ def scan_local_repository(
                 json.dumps(ent.get("attributes", {})), ent["created_at"],
             ))
         for edge in res["relationships"]:
-            batch_edges.append((
-                edge["relationship_id"], edge["tenant_id"], edge["project_id"], edge["graph_version_id"],
-                edge["source_entity_id"], edge["target_entity_id"], edge["relationship_type"],
-                edge["verification_status"], json.dumps(edge.get("evidence_ids", [])),
-                edge.get("source_resource_id"), edge.get("extractor_name"), edge.get("extractor_version"),
-                edge.get("source_version"), edge.get("observed_at"), edge.get("last_verified_at"),
-                edge.get("confidence"),
-            ))
+            add_edge(edge)
         for chk in res["chunks"]:
             batch_chunks.append((
                 chk["chunk_id"], chk["tenant_id"], chk["project_id"], chk["graph_version_id"],
@@ -547,6 +553,9 @@ def scan_local_repository(
                 json.dumps(ev["locator"]), ev["excerpt"], ev["content_hash"],
                 ev["extractor"], ev["extractor_version"], ev["observed_at"],
             ))
+
+    for edge in calls.resolve():
+        add_edge(edge)
 
     new_entities = len(batch_entities)
     new_edges = len(batch_edges)
