@@ -34,6 +34,8 @@ from app.services.retrieval_service import (
     fetch_evidence_map,
     search_enterprise_context,
 )
+from app.services.flow import trace_flow
+from app.services.snapshot_stats import snapshot_stats
 from app.services.summary_service import generate_project_dictionary, generate_project_summary
 from app.services.stores import (
     get_active_snapshot_id,
@@ -294,21 +296,17 @@ def project_overview(project_id: str, ctx: AccessContext = Depends(get_current_a
             snap_row = conn.execute("SELECT * FROM graph_snapshots WHERE id=? AND tenant_id=?", (snapshot_id, ctx.tenant_id)).fetchone()
             snap = dict(snap_row) if snap_row else None
 
-    entities = graph_repo.list_entities(ctx.tenant_id, project_id, snapshot_id, limit=500) if snapshot_id else []
-    edges = graph_repo.list_relationships(ctx.tenant_id, project_id, snapshot_id, limit=1000) if snapshot_id else []
-
-    verified = sum(1 for e in edges if e["verification_status"] in ("VERIFIED", "HUMAN_CONFIRMED"))
-    inferred = sum(1 for e in edges if e["verification_status"] == "INFERRED")
-    by_type: dict[str, int] = {}
-    for ent in entities:
-        by_type[ent["entity_type"]] = by_type.get(ent["entity_type"], 0) + 1
-
+    by_type, statuses, _, stale = snapshot_stats(ctx.tenant_id, project_id, snapshot_id)
+    verified = statuses.get("VERIFIED", 0) + statuses.get("HUMAN_CONFIRMED", 0)
+    inferred = statuses.get("INFERRED", 0)
     return {
         "project": dict(proj) if proj else None,
         "active_snapshot": snap,
+        "current_parser_version": PARSER_BUNDLE_VERSION,
+        "stale_repositories": stale,
         "counts": {
-            "entities": len(entities),
-            "relationships": len(edges),
+            "entities": sum(by_type.values()),
+            "relationships": sum(statuses.values()),
             "verified_edges": verified,
             "inferred_edges": inferred,
             "repositories": repo_count,
@@ -398,6 +396,12 @@ def scan_local_repository(
     prev_snap_id = get_active_snapshot_id(ctx.tenant_id, project_id)
 
     with connect_db() as conn:
+        prior = conn.execute(
+            "SELECT id FROM repositories WHERE tenant_id=? AND project_id=? AND full_name=?",
+            (ctx.tenant_id, project_id, req.full_name),
+        ).fetchone()
+        if prior:
+            repo_id = prior["id"]
         max_ver = conn.execute(
             "SELECT COALESCE(MAX(version_no), 0) AS v FROM graph_snapshots WHERE tenant_id=? AND project_id=?",
             (ctx.tenant_id, project_id),
@@ -418,9 +422,18 @@ def scan_local_repository(
             (job_id, ctx.tenant_id, project_id, repo_id, f"local:{project_id}:{req.full_name}:{commit_sha}", now, now),
         )
 
-    # Carry forward ALL existing active snapshot entities/edges/chunks via fast SQL INSERT...SELECT
+    # Replace this source and rebuild project-wide links in the new snapshot only.
     if prev_snap_id:
         with connect_db() as conn:
+            # Older rescans generated new source IDs despite upserting the same repository.
+            conn.execute("CREATE TEMP TABLE replaced_sources (id TEXT PRIMARY KEY)")
+            conn.execute("INSERT INTO replaced_sources VALUES (?)", (repo_id,))
+            conn.execute("""
+                INSERT OR IGNORE INTO replaced_sources
+                SELECT source_resource_id FROM graph_entities
+                WHERE tenant_id=? AND project_id=? AND graph_version_id=? AND entity_type='File'
+                  AND json_extract(attributes_json,'$.repository')=?
+            """, (ctx.tenant_id, project_id, prev_snap_id, req.full_name))
             conn.execute(
                 """INSERT OR IGNORE INTO graph_entities (
                        versioned_entity_key, tenant_id, project_id, graph_version_id,
@@ -436,7 +449,7 @@ def scan_local_repository(
                           source_version, freshness_state, parser_version,
                           attributes_json, created_at
                    FROM graph_entities
-                   WHERE tenant_id=? AND project_id=? AND graph_version_id=?""",
+                   WHERE tenant_id=? AND project_id=? AND graph_version_id=? AND NOT EXISTS (SELECT 1 FROM replaced_sources WHERE id=source_resource_id)""",
                 (snap_id, snap_id, ctx.tenant_id, project_id, prev_snap_id),
             )
             conn.execute(
@@ -453,7 +466,7 @@ def scan_local_repository(
                           extractor_name, extractor_version, source_version,
                           observed_at, last_verified_at, confidence
                    FROM graph_relationships
-                   WHERE tenant_id=? AND project_id=? AND graph_version_id=?""",
+                   WHERE extractor_name IS NOT 'python-linker' AND tenant_id=? AND project_id=? AND graph_version_id=? AND NOT EXISTS (SELECT 1 FROM replaced_sources WHERE id=source_resource_id)""",
                 (snap_id, ctx.tenant_id, project_id, prev_snap_id),
             )
             conn.execute(
@@ -469,7 +482,7 @@ def scan_local_repository(
                           language, chunk_type, line_start, line_end,
                           source_version, evidence_id, text, metadata_json
                    FROM vector_chunks
-                   WHERE tenant_id=? AND project_id=? AND graph_version_id=?""",
+                   WHERE tenant_id=? AND project_id=? AND graph_version_id=? AND NOT EXISTS (SELECT 1 FROM replaced_sources WHERE id=source_resource_id)""",
                 (snap_id, snap_id, ctx.tenant_id, project_id, prev_snap_id),
             )
 
@@ -493,7 +506,8 @@ def scan_local_repository(
             edge.get("confidence"),
         ))
 
-    calls = PythonCalls()
+    package = target.name if (target / "__init__.py").is_file() and target.name.isidentifier() else None
+    calls = PythonCalls(package)
     for fpath in target.rglob("*"):
         if fpath.is_dir():
             continue
@@ -554,11 +568,8 @@ def scan_local_repository(
                 ev["extractor"], ev["extractor_version"], ev["observed_at"],
             ))
 
-    for edge in calls.resolve():
-        add_edge(edge)
 
     new_entities = len(batch_entities)
-    new_edges = len(batch_edges)
     new_chunks = len(batch_chunks)
 
     # Single-transaction bulk insert (100x faster than per-row commits)
@@ -574,6 +585,12 @@ def scan_local_repository(
                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 batch_entities,
             )
+        scope = (ctx.tenant_id, project_id, snap_id)
+        new_edges = len(batch_edges)
+        for edge in calls.resolve(conn, scope, commit_sha, now):
+            add_edge(edge)
+            if edge["source_resource_id"] == repo_id:
+                new_edges += 1
         if batch_edges:
             conn.executemany(
                 """INSERT OR REPLACE INTO graph_relationships (
@@ -747,6 +764,7 @@ def delete_document(document_id: str, ctx: AccessContext = Depends(get_current_a
 @router.get("/projects/{project_id}/graph")
 def get_project_graph(
     project_id: str,
+    q: Optional[str] = Query(default=None),
     entity_type: Optional[str] = Query(default=None),
     ctx: AccessContext = Depends(get_current_access_context),
 ):
@@ -754,13 +772,26 @@ def get_project_graph(
     snap_id = get_active_snapshot_id(ctx.tenant_id, project_id)
     if not snap_id:
         return {"graph_version_id": None, "nodes": [], "edges": []}
-    nodes = graph_repo.list_entities(ctx.tenant_id, project_id, snap_id, entity_type=entity_type, limit=200)
-    node_ids = {n["entity_id"] for n in nodes}
-    edges = [
-        e for e in graph_repo.list_relationships(ctx.tenant_id, project_id, snap_id, limit=500)
-        if e["source_entity_id"] in node_ids and e["target_entity_id"] in node_ids
-    ]
-    return {"graph_version_id": snap_id, "nodes": nodes, "edges": edges}
+    nodes = graph_repo.list_entities(ctx.tenant_id, project_id, snap_id, entity_type=entity_type,
+                                     search=q, limit=201)
+    ids = [node["entity_id"] for node in nodes[:200]]
+    edges = graph_repo.visible_edges(ctx.tenant_id, project_id, snap_id, ids)
+    return {"graph_version_id": snap_id, "nodes": nodes[:200], "edges": edges[:500],
+            "truncated": len(nodes) > 200 or len(edges) > 500}
+
+
+@router.get("/projects/{project_id}/entities/{entity_id}/flow")
+def execution_flow(project_id: str, entity_id: str, incoming: bool = False,
+                   depth: int = Query(default=4, ge=1, le=6),
+                   ctx: AccessContext = Depends(get_current_access_context)):
+    require_project_access(ctx, project_id)
+    snap = get_active_snapshot_id(ctx.tenant_id, project_id)
+    if not snap or not graph_repo.get_entity(ctx.tenant_id, project_id, snap, entity_id):
+        raise HTTPException(status_code=404, detail="Entity unavailable in active snapshot")
+    flow = trace_flow((ctx.tenant_id, project_id, snap), entity_id, depth, incoming)
+    ids = [eid for step in flow["steps"] for eid in step["evidence_ids"][:3]]
+    flow["evidence"] = fetch_evidence_map(ctx.tenant_id, project_id, ids)
+    return flow
 
 
 @router.get("/projects/{project_id}/entities")

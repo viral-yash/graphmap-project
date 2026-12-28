@@ -128,6 +128,10 @@ def init_db() -> None:
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS python_facts (
+                tenant_id TEXT, project_id TEXT, file_id TEXT, source_version TEXT, payload TEXT NOT NULL,
+                PRIMARY KEY (tenant_id, project_id, file_id, source_version)
+            );
             CREATE TABLE IF NOT EXISTS source_evidence (
                 evidence_id TEXT PRIMARY KEY,
                 tenant_id TEXT NOT NULL,

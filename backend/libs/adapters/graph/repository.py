@@ -311,6 +311,19 @@ class LocalGraphRepository(GraphRepository):
             ).fetchall()
             return [self._row_to_edge(r) for r in rows]
 
+    def visible_edges(self, tenant_id, project_id, graph_version_id, ids):
+        if not ids:
+            return []
+        marks = ",".join("?" for _ in ids)
+        with self._connect() as conn:
+            rows = conn.execute(f"""
+                SELECT * FROM graph_relationships
+                WHERE tenant_id=? AND project_id=? AND graph_version_id=?
+                  AND source_entity_id IN ({marks}) AND target_entity_id IN ({marks})
+                ORDER BY relationship_id LIMIT 501
+            """, (tenant_id, project_id, graph_version_id, *ids, *ids))
+            return [self._row_to_edge(row) for row in rows]
+
     def traverse_dependencies(
         self,
         tenant_id: str,

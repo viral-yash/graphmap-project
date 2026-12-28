@@ -247,10 +247,10 @@ def parse_python_file(
 
 
     if calls is not None:
-        calls.collect(rel_path, tree, symbols, relationships)
+        calls.collect(rel_path, tree, symbols, file_entity_id, evidence, lines)
 
     for module in modules:
-        mod_key = make_canonical_key(tenant_id, "github", "package", module)
+        mod_key = make_canonical_key(tenant_id, "github", "package", f"{repo_id}:{module}")
         mod_id = _stable_id("ent", mod_key)
         entities.append({
             "entity_id": mod_id,

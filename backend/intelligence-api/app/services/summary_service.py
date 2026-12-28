@@ -18,7 +18,8 @@ from collections import Counter
 from typing import Any
 
 from app.db.database import connect_db
-from app.services.stores import get_active_snapshot_id, graph_repo
+from app.services.stores import get_active_snapshot_id
+from app.services.snapshot_stats import snapshot_stats
 
 
 def _clean_markdown(text: str, max_len: int = 320) -> str:
@@ -61,7 +62,9 @@ def generate_project_summary(tenant_id: str, project_id: str) -> dict[str, Any]:
         ev_rows = conn.execute(
             """SELECT evidence_id, source_type, source_resource_id, external_source_id, locator_json, excerpt
                FROM source_evidence
-               WHERE tenant_id=? AND project_id=?""",
+               WHERE tenant_id=? AND project_id=?
+                 AND (source_type='document' OR lower(locator_json) LIKE '%readme%')
+               ORDER BY observed_at ASC""",
             (tenant_id, project_id),
         ).fetchall()
 
@@ -85,17 +88,19 @@ def generate_project_summary(tenant_id: str, project_id: str) -> dict[str, Any]:
             "evidence_ids": [],
         }
 
-    entities = graph_repo.list_entities(tenant_id, project_id, snapshot_id, limit=500)
-    edges = graph_repo.list_relationships(tenant_id, project_id, snapshot_id, limit=1000)
-
-    # Language breakdown from entity attributes
-    lang_counts: Counter[str] = Counter()
-    by_type: dict[str, list[dict[str, Any]]] = {}
-    for ent in entities:
-        by_type.setdefault(ent["entity_type"], []).append(ent)
-        lang = ent.get("attributes", {}).get("language")
-        if lang and ent["entity_type"] == "File":
-            lang_counts[str(lang)] += 1
+    types, statuses, languages, stale = snapshot_stats(tenant_id, project_id, snapshot_id)
+    lang_counts = Counter()
+    for counts in languages.values():
+        lang_counts.update(counts)
+    by_type = {}
+    by_repo = {}
+    with connect_db() as conn:
+        for row in conn.execute("""
+            SELECT source_resource_id, entity_type, display_name FROM graph_entities
+            WHERE tenant_id=? AND project_id=? AND graph_version_id=? ORDER BY display_name
+        """, (tenant_id, project_id, snapshot_id)):
+            by_type.setdefault(row["entity_type"], []).append(row)
+            by_repo.setdefault(row["source_resource_id"], []).append(row)
 
     # Gather README / doc excerpts per repository/source
     readme_by_repo: dict[str, tuple[str, str]] = {}  # resource_id -> (excerpt, evidence_id)
@@ -115,23 +120,22 @@ def generate_project_summary(tenant_id: str, project_id: str) -> dict[str, Any]:
                 doc_excerpts.append((r["external_source_id"], cleaned, r["evidence_id"]))
 
     # Aggregate scan coverage from jobs
-    files_scanned = 0
+    files_scanned = types.get("File", 0)
+    seen_jobs = set()
     unsupported_files = 0
     for j in job_rows:
         s = json.loads(j["summary_json"] or "{}")
-        files_scanned += int(s.get("files_scanned", 0))
+        if "files_scanned" not in s or j["source_resource_id"] in seen_jobs:
+            continue
+        seen_jobs.add(j["source_resource_id"])
         unsupported_files += int(s.get("unsupported_files", 0))
 
     # Build per-repository summaries
     repo_summaries: list[dict[str, Any]] = []
     for repo in repo_rows:
         rid = repo["id"]
-        repo_ents = [e for e in entities if e.get("source_resource_id") == rid]
-        repo_langs = Counter(
-            str(e.get("attributes", {}).get("language"))
-            for e in repo_ents
-            if e["entity_type"] == "File" and e.get("attributes", {}).get("language")
-        )
+        repo_ents = by_repo.get(rid, [])
+        repo_langs = languages.get(rid, Counter())
         key_symbols = [
             e["display_name"]
             for e in repo_ents
@@ -175,7 +179,7 @@ def generate_project_summary(tenant_id: str, project_id: str) -> dict[str, Any]:
         lang_phrase = f" written primarily in {', '.join(top_langs)}" if top_langs else ""
         overview_parts.append(
             f"It indexes {len(repo_summaries)} repositor{'y' if len(repo_summaries) == 1 else 'ies'}{lang_phrase}, "
-            f"mapping {len(entities)} canonical entities and {len(edges)} relationships."
+            f"mapping {sum(types.values())} canonical entities and {sum(statuses.values())} relationships."
         )
     if doc_excerpts:
         doc_name, doc_text, doc_ev = doc_excerpts[0]
@@ -186,6 +190,8 @@ def generate_project_summary(tenant_id: str, project_id: str) -> dict[str, Any]:
         return [e["display_name"] for e in by_type.get(entity_type, [])[:limit]]
 
     gaps: list[str] = []
+    if stale:
+        gaps.append("Rescan repositories indexed with an older parser: " + ", ".join(stale))
     if unsupported_files > 0:
         gaps.append(f"{unsupported_files} file(s) had unsupported extensions and were not parsed.")
     if not readme_by_repo and not doc_excerpts:
@@ -197,8 +203,8 @@ def generate_project_summary(tenant_id: str, project_id: str) -> dict[str, Any]:
         "project_name": proj["name"],
         "graph_version_id": snapshot_id,
         "status": "OK",
-        "overview": " ".join(overview_parts) or f"{proj['name']} contains {len(entities)} indexed entities.",
-        "languages": [{"language": l, "files": c} for l, c in lang_counts.most_common(8)],
+        "overview": " ".join(overview_parts) or f"{proj['name']} contains {sum(types.values())} indexed entities.",
+        "languages": [{"language": l, "files": c} for l, c in lang_counts.most_common()],
         "repositories": repo_summaries,
         "documents": [dict(d) for d in doc_rows],
         "highlights": {

@@ -14,6 +14,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { apiFetch, getToken, setToken } from './api/client';
+import { CallFlow } from './components/CallFlow';
 import { GraphCanvas } from './components/GraphCanvas';
 import type {
   EntityNode,
@@ -62,6 +63,12 @@ export default function App() {
   const [graphNodes, setGraphNodes] = useState<EntityNode[]>([]);
   const [graphEdges, setGraphEdges] = useState<RelationshipEdge[]>([]);
   const [entityFilter, setEntityFilter] = useState('');
+  const [graphQuery, setGraphQuery] = useState('');
+  const [graphLimited, setGraphLimited] = useState(false);
+  useEffect(() => {
+    setSelectedNode(null);
+    setSelectedDeps(null);
+  }, [activeProjectId, graphQuery, entityFilter]);
   const [selectedNode, setSelectedNode] = useState<EntityNode | null>(null);
   const [selectedDeps, setSelectedDeps] = useState<any>(null);
 
@@ -124,7 +131,7 @@ export default function App() {
   useEffect(() => {
     if (!user || !activeProjectId) return;
     loadProjectTabData(tab, activeProjectId);
-  }, [user, activeProjectId, tab, entityFilter]);
+  }, [user, activeProjectId, tab, entityFilter, graphQuery]);
 
   async function loadProjectTabData(currentTab: Tab, projectId: string) {
     setNotice(null);
@@ -137,10 +144,13 @@ export default function App() {
         setOverview(data);
         setProjectSummary(sum);
       } else if (currentTab === 'graph') {
-        const q = entityFilter ? `?entity_type=${encodeURIComponent(entityFilter)}` : '';
-        const data = await apiFetch<{ nodes: EntityNode[]; edges: RelationshipEdge[] }>(
-          `/api/v1/projects/${projectId}/graph${q}`
+        const q = new URLSearchParams();
+        if (entityFilter) q.set('entity_type', entityFilter);
+        if (graphQuery) q.set('q', graphQuery);
+        const data = await apiFetch<{ nodes: EntityNode[]; edges: RelationshipEdge[]; truncated?: boolean }>(
+          `/api/v1/projects/${projectId}/graph?${q}`
         );
+        setGraphLimited(!!data.truncated);
         setGraphNodes(data.nodes);
         setGraphEdges(data.edges);
       } else if (currentTab === 'impact') {
@@ -455,6 +465,14 @@ export default function App() {
                 {overview.project?.description}
               </p>
 
+              {overview.stale_repositories?.length > 0 && (
+                <div className="card" role="alert" style={{ marginBottom: 16 }}>
+                  <strong>Index update available · {overview.current_parser_version}</strong>
+                  <p>Rescan these repositories in Sources using their existing names to refresh call paths and evidence.</p>
+                  <div>{overview.stale_repositories.join(', ')}</div>
+                  <button className="btn" onClick={() => setTab('sources')}>Open Sources</button>
+                </div>
+              )}
               {projectSummary && (
                 <div className="card" style={{ marginBottom: 20 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
@@ -594,6 +612,16 @@ export default function App() {
                 </select>
               </div>
 
+              <form onSubmit={event => {
+                event.preventDefault();
+                setGraphQuery(String(new FormData(event.currentTarget).get('query') || '').trim());
+              }} style={{ marginBottom: 14 }}>
+                <input className="input" aria-label="Find graph node" name="query" defaultValue={graphQuery}
+                  placeholder="Find a function, endpoint or file" style={{ maxWidth: 320 }} />
+                <button className="btn" type="submit">Find nodes</button>
+                <span className="muted"> {graphNodes.length} nodes · {graphEdges.length} matching links
+                  {graphLimited && ' · Partial view. Narrow the search.'}</span>
+              </form>
               <div className="graph-layout">
                 <GraphCanvas
                   nodes={graphNodes}
@@ -615,6 +643,7 @@ export default function App() {
                       <div className="code-block" style={{ marginBottom: 12 }}>
                         {JSON.stringify(selectedNode.attributes, null, 2)}
                       </div>
+                      <CallFlow key={selectedNode.entity_id} project={activeProjectId} entity={selectedNode.entity_id} />
                       <h4>Connected Paths ({selectedDeps?.paths?.length || 0})</h4>
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 280, overflowY: 'auto' }}>
                         {(selectedDeps?.paths || []).slice(0, 12).map((p: any, idx: number) => (

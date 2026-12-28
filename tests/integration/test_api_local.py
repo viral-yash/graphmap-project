@@ -404,3 +404,97 @@ def test_scan_resolves_direct_python_calls(tmp_path):
             ("checkout", "submit"), ("checkout", "charge"), ("submit", "charge"),
         }
         assert all(e["verification_status"] == "INFERRED" and e["evidence_ids"] for e in calls)
+
+
+def _scan_project(client, name):
+    headers = _login_demo(client)
+    workspace = client.get("/api/v1/workspaces", headers=headers).json()["items"][0]
+    project = client.post("/api/v1/projects", headers=headers, json={
+        "workspace_id": workspace["id"], "name": name,
+    }).json()
+    base = f"/api/v1/projects/{project['id']}"
+
+    def scan(folder):
+        response = client.post(base + "/repositories/scan-local", headers=headers, json={
+            "full_name": "local/" + folder.name, "local_path": str(folder),
+        })
+        assert response.status_code == 202, response.text
+        return response.json()["snapshot_id"]
+
+    return base, headers, scan
+
+
+def test_cross_repo_call_sites_and_rescans(tmp_path):
+    api, lib, duplicate = [tmp_path / name for name in ("api", "lib", "duplicate")]
+    for folder in (api, lib, duplicate):
+        folder.mkdir()
+    (api / "handler.py").write_text(
+        "from provider import Client as Remote\n"
+        "def submit():\n    client = Remote()\n    client.send()\n    client.send()\n"
+        "def callback(client):\n    client.send()\n"
+        "class Service:\n    def __init__(self): self.transport = Remote()\n"
+        "    def run(self): self.transport.send()\n", encoding="utf-8")
+    for folder in (lib, duplicate):
+        (folder / "provider.py").write_text(
+            "class Client:\n    def send(self): self.persist()\n    def persist(self): pass\n",
+            encoding="utf-8")
+    with TestClient(app) as client:
+        base, headers, scan = _scan_project(client, "Cross repository")
+        scan(api)
+        scan(lib)
+        graph = client.get(base + "/graph", headers=headers).json()
+        ids = {n["display_name"]: n["entity_id"] for n in graph["nodes"]}
+        assert any(e["source_entity_id"] == ids["handler.py"] and
+                   e["target_entity_id"] == ids["provider.py"] for e in graph["edges"])
+
+        def trace(name, incoming=False):
+            path = f"{base}/entities/{ids[name]}/flow"
+            assert client.get(path).status_code == 401
+            return client.get(path, headers=headers, params={"incoming": incoming}).json()
+
+        flow = trace("submit")
+        assert flow["steps"][-1]["names"] == ["submit", "Client.send", "Client.persist"]
+        assert sorted(ev["locator"]["line_start"] for ev in flow["evidence"].values()) == [2, 4, 5]
+        callers = trace("Client.persist", True)["steps"]
+        assert flow["steps"][-1]["names"] in [step["names"] for step in callers]
+        assert trace("Service.run")["steps"][0]["names"] == ["Service.run", "Client.send"]
+        assert not trace("callback")["steps"]
+        scan(duplicate)
+        assert not trace("submit")["steps"]
+        (duplicate / "provider.py").unlink()
+        scan(duplicate)
+        assert trace("submit")["steps"]
+        (lib / "provider.py").write_text("def replaced(): pass\n", encoding="utf-8")
+        scan(lib)
+        assert not trace("submit")["steps"]
+        assert not client.get(base + "/entities?q=Client.persist", headers=headers).json()["items"]
+        summary = client.get(base + "/summary", headers=headers).json()
+        assert summary["languages"] == [{"language": "python", "files": 2}]
+
+
+def test_snapshot_counts_and_mixed_parser_versions(tmp_path):
+    from app.db.database import connect_db
+    repo = tmp_path / "bulk"
+    repo.mkdir()
+    (repo / "many.py").write_text("def root(): pass\n" + "".join(
+        f"def action{i}(): root()\n" for i in range(520)), encoding="utf-8")
+    (repo / "web.ts").write_text("export function hello() {}\n", encoding="utf-8")
+    with TestClient(app) as client:
+        base, headers, scan = _scan_project(client, "Uncapped totals")
+        snap = scan(repo)
+        with connect_db() as db:
+            db.execute("UPDATE graph_entities SET parser_version='old' WHERE graph_version_id=? AND entity_type='File'", (snap,))
+        overview = client.get(base + "/overview", headers=headers).json()
+        assert overview["stale_repositories"] == ["local/bulk"]
+        assert overview["counts"]["entities"] == overview["active_snapshot"]["entity_count"] > 500
+        assert overview["counts"]["relationships"] == overview["active_snapshot"]["relationship_count"] > 1000
+        assert overview["counts"]["inferred_edges"] == 520
+        summary = client.get(base + "/summary", headers=headers).json()
+        assert {lang["language"] for lang in summary["languages"]} == {"python", "typescript"}
+        assert str(overview["counts"]["relationships"]) in summary["overview"]
+        assert client.get(base + "/graph", headers=headers).json()["truncated"]
+        assert client.get(base + "/graph?q=action519", headers=headers).json()["nodes"]
+        scan(repo)
+        refreshed = client.get(base + "/overview", headers=headers).json()
+        assert not refreshed["stale_repositories"]
+        assert refreshed["counts"]["entities"] == overview["counts"]["entities"]
