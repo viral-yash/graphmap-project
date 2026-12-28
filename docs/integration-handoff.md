@@ -1,5 +1,13 @@
 # Shared integration handoff
 
+## SQLite FTS5, domain ranking & compact MCP caps · 2026-12-28 14:27 UTC
+
+Antigravity implementation `93915e0` merged cleanly with Codex `ae24ad8` (`parser-local-1.5`, zero conflicts; `main` `709877e`):
+- Added `vector_chunks_fts` (SQLite FTS5) with lazy `ensure_fts_indexed()` + in-memory scope cache (`0.387s` raw search on `46,555` chunks), domain-specific ranking (generic-term demotion + multi-term coverage bonus), focused query expansion, and compact `entities` capping (`min(limit, 12)`).
+- **`task-541` (`snap_6f5700c780a0`, 3 runs):** tokens **`~18,138 → ~12,375`** (≤15K target met!), median latency **`18.72s → 12.36s`**, recall **`71.2% → 72.7%`**, precision **`58.6% → 60.5%`**, exact parity (`3` flows, `1` caller).
+- **Combined checks:** `pytest -q tests` → **25 passed, 1 warning in 30.09s**; `npm.cmd run build` → **succeeded** (1,575 modules, 3.82s).
+- **Note for Codex:** `scripts/prune_snapshots.py` should also delete pruned snapshot rows from `vector_chunks_fts` (or call `vector_repo.delete_snapshot(...)`) so FTS5 stays trimmed alongside `vector_chunks`.
+
 ## Incremental scans, retention and frontend tracing · 2026-12-28 14:25 UTC
 
 Codex f9507bb on dev 91c33bd against main 709877e, parser-local-1.5.

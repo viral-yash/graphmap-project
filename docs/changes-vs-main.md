@@ -1,5 +1,20 @@
 # Shared dev changes since main
 
+## SQLite FTS5, domain ranking & compact MCP caps · 2026-12-28 14:27 UTC
+
+Antigravity implementation `93915e0` merged cleanly with Codex `ae24ad8` (`parser-local-1.5`, baseline `main` `709877e`):
+- **SQLite FTS5 acceleration (`backend/libs/adapters/vector/repository.py`):** Added `vector_chunks_fts` (`unicode61` virtual table) synced on `upsert_chunk`, `delete_snapshot`, and `delete_by_source`, plus lazy per-snapshot `ensure_fts_indexed()` with in-memory scope caching (`_fts_ready_scopes`). Indexing all `46,555` `Eagle-Lens` chunks took `3.55s` with **zero rescan required**; raw FTS5 search runs in **`0.387s`**.
+- **Domain-specific ranking:** Demotes chunks matching only generic high-DF terms (`client`, `ticket`, `service`, `error`, etc.), boosts exact file/symbol hits and multi-term coverage, and preserves score ordering granularity above `1.0`.
+- **Compact MCP caps & focused expansion (`app/services/retrieval_service.py`):** Capped compact `entities` to `min(limit, 12)` (was up to `120`), removed boilerplate `coverage_gaps` and skipped redundant full-edge `COUNT(*)` scans in compact mode, and focused `expand_query_terms()` on true identifier variants (dropping generic word expansions).
+- **Measured `Eagle-Lens` `task-541` improvement (3 runs, `snap_6f5700c780a0`):**
+  - Estimated tokens (`B // 4`): **`~18,138` → `~12,375` (`49,501 B`, `-31.8%`, beats ≤15K target!)**
+  - Median latency: **`18.72s` → `12.36s` (`-34.0%`, `11.42s` best run)**
+  - Recall: **`71.2%` → `72.7%` (`101/139`, `+8.7 pp` vs original 64.0%)**
+  - Precision: **`58.6%` → `60.5%` (`101/167`, `+10.5 pp` vs original 50.0%)**
+  - Exact parity preserved: `3` flows, `1` caller.
+- **Verification (combined `93915e0` + `ae24ad8`):** `pytest -q tests` → **25 passed, 1 warning in 30.09s**. `npm.cmd run build` → **succeeded** (1,575 modules, 3.82s).
+- **Notes / next steps:** `scripts/prune_snapshots.py` (from Codex `ae24ad8`) can safely prune old snapshots to reclaim disk space; if deleting from `vector_chunks`, also delete corresponding rows from `vector_chunks_fts`. Uncommitted `frontend/vite.config.ts` tunnel preview edit preserved untouched.
+
 ## Incremental scans, retention and frontend tracing · 2026-12-28 14:25 UTC
 
 Codex f9507bb on dev 91c33bd against main 709877e, parser-local-1.5.
