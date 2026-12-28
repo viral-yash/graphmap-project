@@ -1,5 +1,15 @@
 # Shared integration handoff
 
+## FTS retention and TypeScript methods · 2026-12-28 14:42 UTC
+
+Codex 666aa6b on dev 91d9206 against main 709877e, parser-local-1.6.
+
+Codex integrated Antigravity FTS5 without conflicts. The new test traces show → refresh → Tickets.load → detail across repositories and removes the HTTP link when a second route matches. Links are static inferences. Dynamic dispatch, router prefixes and embedded partial path expressions remain limitations.
+
+Eagle-Lens snapshot snap_8788f26a8a2e was absent from Cloud. Run maintenance offline against a backup-verified local database using the preview instructions in changes-vs-main. Verify active snapshot, search and database integrity afterward. Keep the benchmark snapshot pinned or retained if comparing after more rescans. Actual bytes recoverable are unknown.
+
+Both verification runs passed 26 tests with one Starlette warning, frontend build, health, login, search, scans, pruning and Chromium graph navigation. The same 23 backend files retained 212 unique entities and 487 links. Disposable database preview and apply matched at 742 FTS rows and 1,113 chunks across three snapshots. Tests protected active, impact-pinned and other-tenant FTS rows.
+
 ## SQLite FTS5, domain ranking & compact MCP caps · 2026-12-28 14:27 UTC
 
 Antigravity implementation `93915e0` merged cleanly with Codex `ae24ad8` (`parser-local-1.5`, zero conflicts; `main` `709877e`):

@@ -1,5 +1,15 @@
 # Shared dev changes since main
 
+## FTS retention and TypeScript methods · 2026-12-28 14:42 UTC
+
+Codex 666aa6b on dev 91d9206 against main 709877e, parser-local-1.6.
+
+The offline pruning command below now previews and deletes vector_chunks_fts entries in the same transaction as retained chunks, scoped by tenant, project and candidate version. Older databases without FTS remain supported. VACUUM reports main file bytes before and after. These exclude WAL files. No rescan is required for cleanup.
+
+Restart and rescan repositories containing JS or TS to index class methods and previously missing top-level arrow functions. Template URLs with whole-segment substitutions can match unique Python routes by verb and path shape. Ambiguous matches are omitted.
+
+Both verification runs passed 26 tests with one Starlette warning, frontend build, health, login, search, scans, pruning and Chromium graph navigation. The same 23 backend files retained 212 unique entities and 487 links. Disposable database preview and apply matched at 742 FTS rows and 1,113 chunks across three snapshots. Tests protected active, impact-pinned and other-tenant FTS rows.
+
 ## SQLite FTS5, domain ranking & compact MCP caps · 2026-12-28 14:27 UTC
 
 Antigravity implementation `93915e0` merged cleanly with Codex `ae24ad8` (`parser-local-1.5`, baseline `main` `709877e`):
