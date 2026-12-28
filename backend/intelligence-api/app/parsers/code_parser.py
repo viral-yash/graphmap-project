@@ -102,12 +102,26 @@ def parse_python_file(
 
     is_test_file = "test" in Path(rel_path).name.lower()
 
+    # ast.walk visits parents before children, including through control-flow blocks.
+    scopes = {tree: ""}
+    modules: dict[str, None] = {}
     for node in ast.walk(tree):
+        scope = scopes.pop(node, "")
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                modules[alias.name] = None
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            modules["." * node.level + node.module] = None
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope = f"{scope}.{node.name}" if scope else node.name
+        for child in ast.iter_child_nodes(node):
+            scopes[child] = scope
+
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             kind = EntityType.CLASS.value if isinstance(node, ast.ClassDef) else (
                 EntityType.TEST.value if is_test_file and node.name.startswith("test_") else EntityType.FUNCTION.value
             )
-            sym_key = make_canonical_key(tenant_id, "github", kind, f"{repo_id}:{rel_path}:{node.name}")
+            sym_key = make_canonical_key(tenant_id, "github", kind, f"{repo_id}:{rel_path}:{scope}")
             sym_id = _stable_id("ent", sym_key)
             line_start = getattr(node, "lineno", 1)
             line_end = getattr(node, "end_lineno", line_start)
@@ -121,10 +135,10 @@ def parse_python_file(
                 "graph_version_id": graph_version_id,
                 "canonical_key": sym_key,
                 "entity_type": kind,
-                "display_name": node.name,
+                "display_name": scope,
                 "source_system": "github",
                 "source_resource_id": repo_id,
-                "source_external_id": f"{repo_name}:{rel_path}::{node.name}",
+                "source_external_id": f"{repo_name}:{rel_path}::{scope}",
                 "source_version": commit_sha,
                 "parser_version": PARSER_BUNDLE_VERSION,
                 "attributes": {"language": "python", "path": rel_path, "line_start": line_start, "line_end": line_end},
@@ -136,7 +150,7 @@ def parse_python_file(
                 "project_id": project_id,
                 "source_type": "github",
                 "source_resource_id": repo_id,
-                "external_source_id": f"{repo_name}:{rel_path}::{node.name}",
+                "external_source_id": f"{repo_name}:{rel_path}::{scope}",
                 "source_version": commit_sha,
                 "locator": {"repository": repo_name, "path": rel_path, "symbol": node.name, "line_start": line_start, "line_end": line_end},
                 "excerpt": excerpt[:500],
@@ -171,7 +185,7 @@ def parse_python_file(
                 "source_type": "github",
                 "source_resource_id": repo_id,
                 "file_path": rel_path,
-                "symbol_fqn": f"{rel_path}::{node.name}",
+                "symbol_fqn": f"{rel_path}::{scope}",
                 "language": "python",
                 "chunk_type": "symbol",
                 "line_start": line_start,
@@ -227,43 +241,44 @@ def parse_python_file(
                                     "confidence": 1.0,
                                 })
 
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            mod_key = make_canonical_key(tenant_id, "github", "package", node.module)
-            mod_id = _stable_id("ent", mod_key)
-            entities.append({
-                "entity_id": mod_id,
-                "tenant_id": tenant_id,
-                "project_id": project_id,
-                "graph_version_id": graph_version_id,
-                "canonical_key": mod_key,
-                "entity_type": EntityType.PACKAGE.value,
-                "display_name": node.module,
-                "source_system": "github",
-                "source_resource_id": repo_id,
-                "source_external_id": node.module,
-                "source_version": commit_sha,
-                "parser_version": PARSER_BUNDLE_VERSION,
-                "attributes": {"ecosystem": "python"},
-                "created_at": now,
-            })
-            relationships.append({
-                "relationship_id": _stable_id("rel", f"{file_entity_id}:DEPENDS_ON:{mod_id}"),
-                "tenant_id": tenant_id,
-                "project_id": project_id,
-                "graph_version_id": graph_version_id,
-                "source_entity_id": file_entity_id,
-                "target_entity_id": mod_id,
-                "relationship_type": RelationshipType.DEPENDS_ON.value,
-                "verification_status": VerificationStatus.VERIFIED.value,
-                "evidence_ids": [file_ev_id],
-                "source_resource_id": repo_id,
-                "extractor_name": "python-ast",
-                "extractor_version": PARSER_BUNDLE_VERSION,
-                "source_version": commit_sha,
-                "observed_at": now,
-                "last_verified_at": now,
-                "confidence": 1.0,
-            })
+
+    for module in modules:
+        mod_key = make_canonical_key(tenant_id, "github", "package", module)
+        mod_id = _stable_id("ent", mod_key)
+        entities.append({
+            "entity_id": mod_id,
+            "tenant_id": tenant_id,
+            "project_id": project_id,
+            "graph_version_id": graph_version_id,
+            "canonical_key": mod_key,
+            "entity_type": EntityType.PACKAGE.value,
+            "display_name": module,
+            "source_system": "github",
+            "source_resource_id": repo_id,
+            "source_external_id": module,
+            "source_version": commit_sha,
+            "parser_version": PARSER_BUNDLE_VERSION,
+            "attributes": {"ecosystem": "python"},
+            "created_at": now,
+        })
+        relationships.append({
+            "relationship_id": _stable_id("rel", f"{file_entity_id}:DEPENDS_ON:{mod_id}"),
+            "tenant_id": tenant_id,
+            "project_id": project_id,
+            "graph_version_id": graph_version_id,
+            "source_entity_id": file_entity_id,
+            "target_entity_id": mod_id,
+            "relationship_type": RelationshipType.DEPENDS_ON.value,
+            "verification_status": VerificationStatus.VERIFIED.value,
+            "evidence_ids": [file_ev_id],
+            "source_resource_id": repo_id,
+            "extractor_name": "python-ast",
+            "extractor_version": PARSER_BUNDLE_VERSION,
+            "source_version": commit_sha,
+            "observed_at": now,
+            "last_verified_at": now,
+            "confidence": 1.0,
+        })
 
     return {"entities": entities, "relationships": relationships, "chunks": chunks, "evidence": evidence}
 

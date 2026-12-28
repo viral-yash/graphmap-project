@@ -301,3 +301,26 @@ def test_full_platform_workflow_and_cross_tenant_isolation():
         assert client.delete(f"/api/v1/mcp-tokens/{tok_res['id']}", headers=headers).status_code == 200
         revoked_check = client.get("/mcp/tools", headers=mcp_headers)
         assert revoked_check.status_code == 401
+
+
+def test_python_scan_preserves_method_scopes_and_imports(tmp_path):
+    (tmp_path / "checkout.py").write_text(
+        "import json, os as operating\nimport json\nfrom pathlib import Path\n"
+        "class Card:\n    def pay(self): pass\n"
+        "class Cash:\n    async def pay(self): pass\n",
+        encoding="utf-8",
+    )
+    with TestClient(app) as client:
+        headers = _login_demo(client)
+        workspace = client.get("/api/v1/workspaces", headers=headers).json()["items"][0]
+        project = client.post("/api/v1/projects", headers=headers, json={
+            "workspace_id": workspace["id"], "name": "Python Scope",
+        }).json()
+        base = f"/api/v1/projects/{project['id']}"
+        scan = client.post(f"{base}/repositories/scan-local", headers=headers, json={
+            "full_name": "local/checkout", "local_path": str(tmp_path),
+        })
+        assert scan.json()["summary"]["new_relationships"] == 7
+        graph = client.get(f"{base}/graph", headers=headers).json()
+        names = {node["display_name"] for node in graph["nodes"]}
+        assert {"Card.pay", "Cash.pay", "json", "os", "pathlib"} <= names
