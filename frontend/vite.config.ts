@@ -8,6 +8,8 @@ export default defineConfig({
   plugins: [react()],
   server: {
     port: 5173,
+    // Allow Cloudflare Quick Tunnel (*.trycloudflare.com) without opening arbitrary Host headers
+    allowedHosts: ['.trycloudflare.com'],
     proxy: {
       // Java Control Plane (:8080): Auth, Workspaces, Projects CRUD, Connections, Audit
       '^/api/v1/auth(/|$)': CONTROL_PLANE_URL,
