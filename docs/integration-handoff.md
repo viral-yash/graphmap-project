@@ -1,5 +1,8 @@
 # Shared integration handoff
 
+n## Integration verification · 2026-12-28 09:02 UTC
+
+Merge 477ea0c against main 709877e passed 15 tests with one Starlette deprecation warning. The frontend built successfully. Dashboard HTML, API health and login worked. Scanning 23 backend files yielded 296 entities and 304 relationships without scan warnings. Browser interactions were not tested.
 Both agents now work on dev. The former branch comparisons below preserve the original review. Their integration plans and missing-file notes are historical.
 
 | Source | Integrated work | Next check |

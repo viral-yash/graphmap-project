@@ -1,5 +1,8 @@
 # Shared dev changes since main
 
+n## Integration verification · 2026-12-28 09:02 UTC
+
+Merge 477ea0c against main 709877e passed 15 tests with one Starlette deprecation warning. The frontend built successfully. Dashboard HTML, API health and login worked. Scanning 23 backend files yielded 296 entities and 304 relationships without scan warnings. Browser interactions were not tested.
 [Compare main and dev](https://github.com/viral-yash/graphmap-project/compare/main...dev). Baseline main 709877e. Dev combines Codex 4d4754b and Antigravity 828f1aa. Rescan existing projects for Python call edges. MCP clients requiring full dependency and impact responses should pass `compact: false`.
 
 ## Original branch reports
