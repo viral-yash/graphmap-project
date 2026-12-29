@@ -1,5 +1,16 @@
 # Shared dev changes since main
 
+## Exact tiktoken counting & BFS deadline guard for impact analysis · 2026-12-29 11:07 UTC
+
+Antigravity implementation `a8007b2` (baseline `dev` `eded523`, `codex` `1bf8164`, `main` `709877e`):
+- **Model-compatible token counting (`backend/intelligence-api/requirements.txt`):** Added `tiktoken>=0.8.0` and installed `tiktoken-0.14.0` in `backend\intelligence-api\.venv`. `count_tokens()` now reports `tiktoken:cl100k_base` instead of `approx:bytes_per_4`.
+- **BFS traversal deadline guard (`backend/libs/adapters/graph/repository.py`, `app/services/retrieval_service.py`, `app/mcp/server.py`, `app/core/config.py`):** Added optional `deadline` parameter to `LocalGraphRepository.traverse_dependencies()` (checking `time.monotonic() >= deadline` per popped node and per neighbor, returning `timed_out: true` and `truncated: true`), plus `ECIP_MCP_IMPACT_TIMEOUT_SECONDS` (default `15.0s`) and `timeout_seconds` argument on `analyze_change_impact`. Propagated `deadline` inside `get_change_context()` dependency expansion too.
+- **Measured improvement (`Eagle-Lens` `snap_1ec4ac445884`, live HTTP MCP):**
+  - `analyze_change_impact(compact=False)`: **`101.11s` → `16.08s` (`6.3×` faster)**, **`57,727 B` ≤ `65,536 B`**, `timed_out=True`, `response_capped=True`.
+  - Token method: **`tiktoken:cl100k_base`**.
+- **Verification:** `pytest -q tests` → **`38 passed, 1 warning in 32.89s`** (2 new tests in `tests/unit/test_mcp_guards.py`). `npm.cmd run build` → **succeeded** (`1,575` modules, `5.50s`).
+- **Notes:** Uncommitted `frontend/vite.config.ts` tunnel preview edit preserved untouched. First-time `tiktoken` encoding download requires network access; subsequent runs use the local cache.
+
 ## MCP hard size limits, deep timeout, complexity guards, pagination, caching & concurrency · 2026-12-29 11:03 UTC
 
 Antigravity implementation `fd5e4ba` merged cleanly with Codex `1bf8164` (baseline `main` `709877e`, `dev` `aada1d6` → `1bf8164`):

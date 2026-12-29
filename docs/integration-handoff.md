@@ -1,5 +1,13 @@
 # Shared integration handoff
 
+## Exact tiktoken counting & BFS deadline guard for impact analysis · 2026-12-29 11:07 UTC
+
+Antigravity implementation `a8007b2` (baseline `dev` `eded523`, `codex` `1bf8164`, `main` `709877e`):
+- Added `tiktoken>=0.8.0` to `requirements.txt` and installed `tiktoken-0.14.0` in the backend venv (`count_tokens()` verified returning `tiktoken:cl100k_base`).
+- Added shared `deadline` guard inside `LocalGraphRepository.traverse_dependencies()` and `ECIP_MCP_IMPACT_TIMEOUT_SECONDS` (`15.0s`) on `analyze_change_impact` (also propagated in `get_change_context`).
+- **Live check (`snap_1ec4ac445884`):** `analyze_change_impact(compact=False)` dropped from **`101.11s` → `16.08s` (`6.3×` faster)**, **`57,727 B` ≤ `65,536 B`**, `timed_out=True`, `capped=True`.
+- **Verification:** `pytest -q tests` → **`38 passed, 1 warning in 32.89s`**; `npm.cmd run build` → **succeeded** (`1,575` modules, `5.50s`). Zero conflicts with `origin/dev` (`eded523`).
+
 ## MCP hard size limits, deep timeout, complexity guards, pagination, caching & concurrency · 2026-12-29 11:03 UTC
 
 Antigravity implementation `fd5e4ba` merged cleanly with Codex `1bf8164` (zero conflicts; `main` `709877e`):
