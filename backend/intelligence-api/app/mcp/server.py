@@ -13,6 +13,17 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.api.deps import get_current_access_context, require_project_access
+from app.core.config import (
+    MCP_DEEP_TIMEOUT_SECONDS,
+    MCP_MAX_RESPONSE_BYTES,
+    MCP_MAX_RESPONSE_TOKENS,
+)
+from app.services.mcp_guards import (
+    QueryComplexityError,
+    compact_json,
+    enforce_response_budget,
+    mcp_retrieval_cache,
+)
 from app.services.retrieval_service import (
     analyze_change_impact,
     compact_dependencies,
@@ -34,7 +45,7 @@ mcp_router = APIRouter()
 
 
 def _compact_json(data: Any) -> str:
-    return json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+    return compact_json(data)
 
 
 MCP_TOOLS = [
@@ -50,6 +61,8 @@ MCP_TOOLS = [
                 "source_types": {"type": "array", "items": {"type": "string"}},
                 "path_prefix": {"type": "string"},
                 "limit": {"type": "integer", "default": 25},
+                "offset": {"type": "integer", "default": 0},
+                "cursor": {"type": "string"},
                 "dedupe_by_file": {"type": "boolean", "default": True},
                 "compact": {"type": "boolean", "default": True},
                 "prefer_impl": {"type": "boolean", "default": True},
@@ -91,7 +104,10 @@ MCP_TOOLS = [
                 "max_depth": {"type": "integer", "default": 4},
                 "compact": {"type": "boolean", "default": True},
                 "max_impacts": {"type": "integer", "default": 40},
+                "offset": {"type": "integer", "default": 0},
+                "cursor": {"type": "string"},
                 "max_tokens": {"type": "integer"},
+                "timeout_seconds": {"type": "number"},
             },
             "required": ["project_id", "change_description"],
         },
@@ -132,6 +148,9 @@ MCP_TOOLS = [
                 "path_prefix": {"type": "string"},
                 "mode": {"type": "string", "enum": ["discovery", "balanced", "deep"], "default": "balanced"},
                 "max_files": {"type": "integer"},
+                "offset": {"type": "integer", "default": 0},
+                "cursor": {"type": "string"},
+                "timeout_seconds": {"type": "number"},
                 "include_impacts": {"type": "boolean"},
                 "include_callers": {"type": "boolean"},
                 "include_flow": {"type": "boolean"},
@@ -172,6 +191,8 @@ MCP_TOOLS = [
                 "include_indirect": {"type": "boolean", "default": False},
                 "max_depth": {"type": "integer", "default": 2},
                 "max_results": {"type": "integer", "default": 30},
+                "offset": {"type": "integer", "default": 0},
+                "cursor": {"type": "string"},
                 "max_tokens": {"type": "integer", "default": 1500},
             },
             "required": ["project_id", "target"],
@@ -229,7 +250,7 @@ def handle_mcp_rpc(
             "id": rpc_id,
             "result": {
                 "protocolVersion": "2025-03-26",
-                "serverInfo": {"name": "ecip-mcp-local", "version": "1.2.0"},
+                "serverInfo": {"name": "ecip-mcp-local", "version": "1.3.0"},
                 "capabilities": {"tools": {}},
             },
         }
@@ -243,125 +264,184 @@ def handle_mcp_rpc(
         project_id = args.get("project_id", "")
         require_project_access(ctx, project_id)
 
-        if name == "search_enterprise_context":
-            data = search_enterprise_context(
-                tenant_id=ctx.tenant_id,
-                project_id=project_id,
-                query=str(args.get("query", "")),
-                entity_type=args.get("entity_type"),
-                source_types=args.get("source_types"),
-                path_prefix=args.get("path_prefix"),
-                limit=int(args.get("limit", 25)),
-                dedupe_by_file=bool(args.get("dedupe_by_file", True)),
-                compact=bool(args.get("compact", True)),
-                prefer_impl=bool(args.get("prefer_impl", True)),
-                include_tests=bool(args.get("include_tests", True)),
-                separate_tests=bool(args.get("separate_tests", False)),
-                expand_query=bool(args.get("expand_query", True)),
-                expand_deps=bool(args.get("expand_deps", False)),
-                mode=args.get("mode"),
-                max_tokens=int(args["max_tokens"]) if args.get("max_tokens") is not None else None,
-            )
-        elif name == "get_dependencies":
-            snap_id = get_active_snapshot_id(ctx.tenant_id, project_id)
-            raw = graph_repo.traverse_dependencies(
-                tenant_id=ctx.tenant_id,
-                project_id=project_id,
-                graph_version_id=snap_id or "",
-                entity_id=str(args.get("entity_id", "")),
-                direction=str(args.get("direction", "both")),
-                max_depth=int(args.get("max_depth", 3)),
-            )
-            if bool(args.get("compact", True)):
-                data = compact_dependencies(
-                    raw,
+        snap_id = get_active_snapshot_id(ctx.tenant_id, project_id) or ""
+        cacheable = name in {
+            "search_enterprise_context",
+            "get_dependencies",
+            "get_evidence",
+            "get_project_dictionary",
+            "get_change_context",
+            "get_file_outline",
+            "find_callers",
+            "trace_execution_flow",
+            "get_architecture_summary",
+        }
+        if cacheable and snap_id:
+            hit, cached_data = mcp_retrieval_cache.get(ctx.tenant_id, project_id, snap_id, str(name), args)
+            if hit:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {"content": [{"type": "text", "text": _compact_json(cached_data)}], "isError": False},
+                }
+
+        try:
+            if name == "search_enterprise_context":
+                data = search_enterprise_context(
+                    tenant_id=ctx.tenant_id,
+                    project_id=project_id,
+                    query=str(args.get("query", "")),
+                    entity_type=args.get("entity_type"),
+                    source_types=args.get("source_types"),
+                    path_prefix=args.get("path_prefix"),
+                    limit=int(args.get("limit", 25)),
+                    offset=int(args.get("offset", 0)),
+                    cursor=args.get("cursor"),
+                    dedupe_by_file=bool(args.get("dedupe_by_file", True)),
+                    compact=bool(args.get("compact", True)),
+                    prefer_impl=bool(args.get("prefer_impl", True)),
+                    include_tests=bool(args.get("include_tests", True)),
+                    separate_tests=bool(args.get("separate_tests", False)),
+                    expand_query=bool(args.get("expand_query", True)),
+                    expand_deps=bool(args.get("expand_deps", False)),
+                    mode=args.get("mode"),
                     max_tokens=int(args["max_tokens"]) if args.get("max_tokens") is not None else None,
                 )
+            elif name == "get_dependencies":
+                raw = graph_repo.traverse_dependencies(
+                    tenant_id=ctx.tenant_id,
+                    project_id=project_id,
+                    graph_version_id=snap_id,
+                    entity_id=str(args.get("entity_id", "")),
+                    direction=str(args.get("direction", "both")),
+                    max_depth=int(args.get("max_depth", 3)),
+                )
+                if bool(args.get("compact", True)):
+                    data = compact_dependencies(
+                        raw,
+                        max_tokens=int(args["max_tokens"]) if args.get("max_tokens") is not None else None,
+                    )
+                else:
+                    data = raw
+            elif name == "analyze_change_impact":
+                data = analyze_change_impact(
+                    tenant_id=ctx.tenant_id,
+                    project_id=project_id,
+                    change_description=str(args.get("change_description", "")),
+                    target_entity_id=args.get("target_entity_id"),
+                    max_depth=int(args.get("max_depth", 4)),
+                    created_by=ctx.principal_id,
+                    compact=bool(args.get("compact", True)),
+                    max_impacts=int(args.get("max_impacts", 40)),
+                    offset=int(args.get("offset", 0)),
+                    cursor=args.get("cursor"),
+                    max_tokens=int(args["max_tokens"]) if args.get("max_tokens") is not None else None,
+                    timeout_seconds=float(args["timeout_seconds"]) if args.get("timeout_seconds") is not None else None,
+                )
+            elif name == "get_evidence":
+                ev_id = str(args.get("evidence_id", ""))
+                max_chars = max(int(args.get("max_chars", 500)), 50)
+                ev = fetch_evidence_map(ctx.tenant_id, project_id, [ev_id])
+                record = ev.get(ev_id)
+                if record and record.get("excerpt") and len(record["excerpt"]) > max_chars:
+                    record = {**record, "excerpt": record["excerpt"][:max_chars]}
+                data = record or {"error": "Evidence not found"}
+            elif name == "get_project_dictionary":
+                data = generate_project_dictionary(
+                    tenant_id=ctx.tenant_id,
+                    project_id=project_id,
+                    max_terms=int(args.get("max_terms", 35)),
+                )
+            elif name == "get_change_context":
+                req_mode = str(args.get("mode", "balanced"))
+                req_timeout = (
+                    float(args["timeout_seconds"])
+                    if args.get("timeout_seconds") is not None
+                    else (MCP_DEEP_TIMEOUT_SECONDS if req_mode == "deep" else None)
+                )
+                data = get_change_context(
+                    tenant_id=ctx.tenant_id,
+                    project_id=project_id,
+                    query=str(args.get("query", "")),
+                    path_prefix=args.get("path_prefix"),
+                    mode=req_mode,
+                    max_files=int(args["max_files"]) if args.get("max_files") is not None else None,
+                    offset=int(args.get("offset", 0)),
+                    cursor=args.get("cursor"),
+                    include_impacts=bool(args["include_impacts"]) if args.get("include_impacts") is not None else None,
+                    include_callers=bool(args["include_callers"]) if args.get("include_callers") is not None else None,
+                    include_flow=bool(args["include_flow"]) if args.get("include_flow") is not None else None,
+                    include_snippets=bool(args["include_snippets"]) if args.get("include_snippets") is not None else None,
+                    expand_deps=bool(args["expand_deps"]) if args.get("expand_deps") is not None else None,
+                    expand_query=bool(args.get("expand_query", True)),
+                    separate_tests=bool(args.get("separate_tests", True)),
+                    prefer_impl=bool(args.get("prefer_impl", True)),
+                    include_tests=bool(args.get("include_tests", True)),
+                    max_tokens=int(args["max_tokens"]) if args.get("max_tokens") is not None else None,
+                    timeout_seconds=req_timeout,
+                )
+            elif name == "get_file_outline":
+                data = get_file_outline(
+                    tenant_id=ctx.tenant_id,
+                    project_id=project_id,
+                    file_path=str(args.get("file_path", "")),
+                    max_symbols=int(args.get("max_symbols", 80)),
+                    max_tokens=int(args.get("max_tokens", 1500)),
+                )
+            elif name == "find_callers":
+                data = find_callers(
+                    tenant_id=ctx.tenant_id,
+                    project_id=project_id,
+                    target=str(args.get("target", "")),
+                    target_entity_id=args.get("target_entity_id"),
+                    include_indirect=bool(args.get("include_indirect", False)),
+                    max_depth=int(args.get("max_depth", 2)),
+                    max_results=int(args.get("max_results", 30)),
+                    offset=int(args.get("offset", 0)),
+                    cursor=args.get("cursor"),
+                    max_tokens=int(args.get("max_tokens", 1500)),
+                )
+            elif name == "trace_execution_flow":
+                data = trace_execution_flow(
+                    tenant_id=ctx.tenant_id,
+                    project_id=project_id,
+                    start=str(args.get("start", "")),
+                    start_entity_id=args.get("start_entity_id"),
+                    direction=str(args.get("direction", "outbound")),
+                    max_depth=int(args.get("max_depth", 4)),
+                    max_paths=int(args.get("max_paths", 8)),
+                    max_tokens=int(args.get("max_tokens", 1800)),
+                )
+            elif name == "get_architecture_summary":
+                data = generate_compact_architecture_summary(
+                    tenant_id=ctx.tenant_id,
+                    project_id=project_id,
+                    max_repos=int(args.get("max_repos", 20)),
+                )
             else:
-                data = raw
-        elif name == "analyze_change_impact":
-            data = analyze_change_impact(
-                tenant_id=ctx.tenant_id,
-                project_id=project_id,
-                change_description=str(args.get("change_description", "")),
-                target_entity_id=args.get("target_entity_id"),
-                max_depth=int(args.get("max_depth", 4)),
-                created_by=ctx.principal_id,
-                compact=bool(args.get("compact", True)),
-                max_impacts=int(args.get("max_impacts", 40)),
-                max_tokens=int(args["max_tokens"]) if args.get("max_tokens") is not None else None,
-            )
-        elif name == "get_evidence":
-            ev_id = str(args.get("evidence_id", ""))
-            max_chars = max(int(args.get("max_chars", 500)), 50)
-            ev = fetch_evidence_map(ctx.tenant_id, project_id, [ev_id])
-            record = ev.get(ev_id)
-            if record and record.get("excerpt") and len(record["excerpt"]) > max_chars:
-                record = {**record, "excerpt": record["excerpt"][:max_chars]}
-            data = record or {"error": "Evidence not found"}
-        elif name == "get_project_dictionary":
-            data = generate_project_dictionary(
-                tenant_id=ctx.tenant_id,
-                project_id=project_id,
-                max_terms=int(args.get("max_terms", 35)),
-            )
-        elif name == "get_change_context":
-            data = get_change_context(
-                tenant_id=ctx.tenant_id,
-                project_id=project_id,
-                query=str(args.get("query", "")),
-                path_prefix=args.get("path_prefix"),
-                mode=str(args.get("mode", "balanced")),
-                max_files=int(args["max_files"]) if args.get("max_files") is not None else None,
-                include_impacts=bool(args["include_impacts"]) if args.get("include_impacts") is not None else None,
-                include_callers=bool(args["include_callers"]) if args.get("include_callers") is not None else None,
-                include_flow=bool(args["include_flow"]) if args.get("include_flow") is not None else None,
-                include_snippets=bool(args["include_snippets"]) if args.get("include_snippets") is not None else None,
-                expand_deps=bool(args["expand_deps"]) if args.get("expand_deps") is not None else None,
-                expand_query=bool(args.get("expand_query", True)),
-                separate_tests=bool(args.get("separate_tests", True)),
-                prefer_impl=bool(args.get("prefer_impl", True)),
-                include_tests=bool(args.get("include_tests", True)),
-                max_tokens=int(args["max_tokens"]) if args.get("max_tokens") is not None else None,
-            )
-        elif name == "get_file_outline":
-            data = get_file_outline(
-                tenant_id=ctx.tenant_id,
-                project_id=project_id,
-                file_path=str(args.get("file_path", "")),
-                max_symbols=int(args.get("max_symbols", 80)),
-                max_tokens=int(args.get("max_tokens", 1500)),
-            )
-        elif name == "find_callers":
-            data = find_callers(
-                tenant_id=ctx.tenant_id,
-                project_id=project_id,
-                target=str(args.get("target", "")),
-                target_entity_id=args.get("target_entity_id"),
-                include_indirect=bool(args.get("include_indirect", False)),
-                max_depth=int(args.get("max_depth", 2)),
-                max_results=int(args.get("max_results", 30)),
-                max_tokens=int(args.get("max_tokens", 1500)),
-            )
-        elif name == "trace_execution_flow":
-            data = trace_execution_flow(
-                tenant_id=ctx.tenant_id,
-                project_id=project_id,
-                start=str(args.get("start", "")),
-                start_entity_id=args.get("start_entity_id"),
-                direction=str(args.get("direction", "outbound")),
-                max_depth=int(args.get("max_depth", 4)),
-                max_paths=int(args.get("max_paths", 8)),
-                max_tokens=int(args.get("max_tokens", 1800)),
-            )
-        elif name == "get_architecture_summary":
-            data = generate_compact_architecture_summary(
-                tenant_id=ctx.tenant_id,
-                project_id=project_id,
-                max_repos=int(args.get("max_repos", 20)),
-            )
-        else:
-            raise HTTPException(status_code=400, detail={"code": "UNKNOWN_TOOL", "message": f"Unknown MCP tool: {name}"})
+                raise HTTPException(status_code=400, detail={"code": "UNKNOWN_TOOL", "message": f"Unknown MCP tool: {name}"})
+        except QueryComplexityError as exc:
+            err_payload = {"error": exc.message, "code": exc.code}
+            return {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {"content": [{"type": "text", "text": _compact_json(err_payload)}], "isError": True},
+            }
+
+        # Enforce hard byte & token ceiling across EVERY MCP tool (including compact=False)
+        req_max_tokens = (
+            min(int(args["max_tokens"]), MCP_MAX_RESPONSE_TOKENS)
+            if args.get("max_tokens") is not None
+            else MCP_MAX_RESPONSE_TOKENS
+        )
+        data = enforce_response_budget(
+            data,
+            max_bytes=MCP_MAX_RESPONSE_BYTES,
+            max_tokens=req_max_tokens,
+        )
+
+        if cacheable and snap_id and isinstance(data, dict) and not data.get("timed_out") and not data.get("partial"):
+            mcp_retrieval_cache.set(ctx.tenant_id, project_id, snap_id, str(name), args, data)
 
         return {
             "jsonrpc": "2.0",

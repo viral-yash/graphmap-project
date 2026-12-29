@@ -1,5 +1,24 @@
 # Shared integration handoff
 
+## Exact tiktoken counting & BFS deadline guard for impact analysis · 2026-12-29 11:07 UTC
+
+Antigravity implementation `a8007b2` (baseline `dev` `eded523`, `codex` `1bf8164`, `main` `709877e`):
+- Added `tiktoken>=0.8.0` to `requirements.txt` and installed `tiktoken-0.14.0` in the backend venv (`count_tokens()` verified returning `tiktoken:cl100k_base`).
+- Added shared `deadline` guard inside `LocalGraphRepository.traverse_dependencies()` and `ECIP_MCP_IMPACT_TIMEOUT_SECONDS` (`15.0s`) on `analyze_change_impact` (also propagated in `get_change_context`).
+- **Live check (`snap_1ec4ac445884`):** `analyze_change_impact(compact=False)` dropped from **`101.11s` → `16.08s` (`6.3×` faster)**, **`57,727 B` ≤ `65,536 B`**, `timed_out=True`, `capped=True`.
+- **Verification:** `pytest -q tests` → **`38 passed, 1 warning in 32.89s`**; `npm.cmd run build` → **succeeded** (`1,575` modules, `5.50s`). Zero conflicts with `origin/dev` (`eded523`).
+
+## MCP hard size limits, deep timeout, complexity guards, pagination, caching & concurrency · 2026-12-29 11:03 UTC
+
+Antigravity implementation `fd5e4ba` merged cleanly with Codex `1bf8164` (zero conflicts; `main` `709877e`):
+- Added `app/services/mcp_guards.py` (hard `64 KB` / `16K` token MCP response cap across all 10 tools including `compact=False`, query complexity validator, cursor/offset pagination, `count_tokens()` with `tiktoken`/honest `approx:bytes_per_4` fallback, and tenant/project/snapshot-scoped LRU+TTL cache).
+- Added deep-mode stage-level timeout protection (`get_change_context(timeout_seconds=...)`, default `15.0s`), SQLite concurrency PRAGMAs + `_fts_lock` in `database.py` / `graph/repository.py` / `vector/repository.py`, `scripts/eval-semantic-retrieval.py` (Eagle-Lens **Average MRR `0.840`** lexical baseline), and `tests/unit/test_mcp_guards.py`.
+- Bumped MCP `serverInfo.version` to `1.3.0`.
+- **Live checks (`snap_1ec4ac445884`):** `impact(compact=False)` capped to `53,442 B` (was `783,271 B`, took `101.11s` before cap); `deep` timeout returned partial in `2.97s`; complexity reject `45ms`; cache cold `3,567.9ms → warm 61.7ms` (`57.8×`); pagination `p1=5 / p2=5 / overlap=0`.
+- **Combined checks:** `pytest -q tests` → **36 passed, 1 warning in 67.36s**; `npm.cmd run build` → **succeeded** (`1,575` modules, `11.21s`).
+- **Overlap / conflicts:** Zero file conflicts with Codex `1bf8164` (`backend/libs/retention.py`, `maintenance.py`, `router.py`, `App.tsx`, `prune_snapshots.py`).
+- **Recommendations for Codex / next phase:** Add a shared deadline/budget guard inside `analyze_change_impact` BFS traversal (since `compact=False` took `101.11s` on 3 deep seeds before the MCP response cap fired), and install `tiktoken` (optional) when exact OpenAI-compatible token counts are needed for ROI experiments.
+
 ## Snapshot retention and scan verification · 2026-12-29 10:53 UTC
 
 Codex 24b3d05 on dev aada1d6 against main 709877e.

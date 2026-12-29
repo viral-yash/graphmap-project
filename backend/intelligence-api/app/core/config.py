@@ -23,6 +23,19 @@ MAX_GRAPH_EDGES = 400
 MAX_SEARCH_RESULTS = 30
 MAX_SCAN_FILES = int(os.getenv("ECIP_MAX_SCAN_FILES", "5000"))
 
+# MCP safety, timeout, pagination, and cache guardrails
+MCP_MAX_RESPONSE_BYTES = int(os.getenv("ECIP_MCP_MAX_RESPONSE_BYTES", "65536"))
+MCP_MAX_RESPONSE_TOKENS = int(os.getenv("ECIP_MCP_MAX_RESPONSE_TOKENS", "16000"))
+MCP_DEEP_TIMEOUT_SECONDS = float(os.getenv("ECIP_MCP_DEEP_TIMEOUT_SECONDS", "15.0"))
+MCP_IMPACT_TIMEOUT_SECONDS = float(os.getenv("ECIP_MCP_IMPACT_TIMEOUT_SECONDS", "15.0"))
+MCP_MAX_QUERY_CHARS = int(os.getenv("ECIP_MCP_MAX_QUERY_CHARS", "500"))
+MCP_MAX_QUERY_TERMS = int(os.getenv("ECIP_MCP_MAX_QUERY_TERMS", "16"))
+MCP_MAX_DEPTH = int(os.getenv("ECIP_MCP_MAX_DEPTH", "5"))
+MCP_MAX_PAGE_SIZE = int(os.getenv("ECIP_MCP_MAX_PAGE_SIZE", "100"))
+MCP_CACHE_TTL_SECONDS = float(os.getenv("ECIP_MCP_CACHE_TTL_SECONDS", "60.0"))
+MCP_CACHE_MAX_ENTRIES = int(os.getenv("ECIP_MCP_CACHE_MAX_ENTRIES", "256"))
+MCP_TOKEN_ENCODING = os.getenv("ECIP_TOKEN_ENCODING", "cl100k_base")
+
 # Store mode flags (future cloud/container swaps: postgres, neo4j, qdrant, s3)
 GRAPH_STORE_BACKEND = os.getenv("ECIP_GRAPH_BACKEND", "local")
 VECTOR_STORE_BACKEND = os.getenv("ECIP_VECTOR_BACKEND", "local")
