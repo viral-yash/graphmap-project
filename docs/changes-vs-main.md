@@ -1,5 +1,15 @@
 # Shared dev changes since main
 
+## Snapshot retention and scan verification · 2026-12-29 10:53 UTC
+
+Codex 24b3d05 on dev aada1d6 against main 709877e.
+
+Set `ECIP_RETAIN_SNAPSHOTS=2` in the Python API process environment and restart to keep two unpinned historical snapshots per project in addition to the active and impact-pinned versions. This is an instance-wide setting. Back up the database before enabling permanent cleanup. Unset, zero or invalid values disable it. No reindex or migration is required.
+
+Each successful new local scan publication can remove up to two oldest eligible snapshots including search and FTS rows. Unchanged scans skip maintenance. Concurrent ingestion or database contention can defer cleanup until another publication. The overview shows retained and pinned counts and the policy. Job summaries include maintenance time and cleanup counts. Operator logs show database-wide SQLite page allocation, reusable bytes and change in used bytes across the scan. These figures exclude WAL and may reflect concurrent activity.
+
+Both verification runs passed 28 tests with one Starlette warning, frontend build, health, login, search and Chromium overview checks. Five forced scans of the same 23 backend files from 432d8c9 preserved the baseline 212 entities, 487 relationships and 371 chunks per snapshot. Two historical versions remained. Incremental scans after 1, 5 and 20 Python edits matched forced rebuilds on entity attributes, edge endpoints/types/statuses and chunk content/locations, including a rename and deletion. All checks used disposable data.
+
 ## Native BM25 FTS5 ranking, DB prune & parser-local-1.6 benchmark · 2026-12-28 14:54 UTC
 
 Antigravity commit `f933ccb` on top of Codex `7e04099` (`parser-local-1.6`, baseline `main` `709877e`):
