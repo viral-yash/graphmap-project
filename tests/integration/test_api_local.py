@@ -767,3 +767,74 @@ def test_typescript_method_to_parameterized_route(tmp_path):
         (api / "other.py").write_text("@app.get('/tickets/{id}')\ndef other(): pass\n")
         scan(api)
         assert not client.get(f"{base}/entities/{ids['Tickets.load']}/flow", headers=headers).json()["steps"]
+
+
+def test_automatic_retention_backlog_and_busy_project(tmp_path, monkeypatch):
+    from app.db.database import connect_db
+
+    monkeypatch.delenv("ECIP_RETAIN_SNAPSHOTS", raising=False)
+    with TestClient(app) as client:
+        base, headers, scan = _scan_project(client, "Automatic retention")
+        source = tmp_path / "service.py"
+
+        def publish(i):
+            source.write_text(f"def action(): return {i}\n")
+            response = client.post(base + "/repositories/scan-local", headers=headers, json={
+                "full_name": "local/" + tmp_path.name, "local_path": str(tmp_path)})
+            assert response.status_code == 202
+            return response.json()
+
+        first = publish(0)
+        assert first["summary"]["retention"]["status"] == "disabled"
+        for i in range(1, 5):
+            publish(i)
+        monkeypatch.setenv("ECIP_RETAIN_SNAPSHOTS", "0")
+        assert publish(5)["summary"]["retention"]["status"] == "disabled"
+        monkeypatch.setenv("ECIP_RETAIN_SNAPSHOTS", "2")
+        with connect_db() as db:
+            db.execute("UPDATE ingestion_jobs SET status='RUNNING' WHERE id=?", (first["job_id"],))
+        assert publish(6)["summary"]["retention"]["status"] == "deferred"
+        with connect_db() as db:
+            db.execute("UPDATE ingestion_jobs SET status='COMPLETED' WHERE id=?", (first["job_id"],))
+        result = publish(7)
+        assert result["summary"]["retention"]["removed"] == 2
+        assert result["summary"]["retention"]["remaining"] == 3
+        assert scan(tmp_path) == result["snapshot_id"]
+        for i in range(8, 11):
+            latest = publish(i)
+        overview = client.get(base + "/overview", headers=headers).json()
+        assert overview["retention"] == {"retained": 2, "pinned": 0, "keep": 2}
+        assert overview["active_snapshot"]["id"] == latest["snapshot_id"]
+
+
+def test_incremental_edits_match_forced_rebuild(tmp_path):
+    from app.db.database import connect_db
+
+    def contents(sid):
+        with connect_db() as db:
+            return [sorted(tuple(row) for row in db.execute(
+                f"SELECT {fields} FROM {table} WHERE graph_version_id=?", (sid,)
+            )) for table, fields in [
+                ("graph_entities", "entity_id,display_name,entity_type,attributes_json"),
+                ("graph_relationships", "source_entity_id,target_entity_id,relationship_type,verification_status"),
+                ("vector_chunks", "file_path,symbol_fqn,line_start,line_end,text")]]
+
+    for i in range(24):
+        (tmp_path / f"mod{i}.py").write_text(f"def f{i}(): return {i}\n")
+    (tmp_path / "entry.py").write_text("from mod0 import f0\ndef run(): return f0()\n")
+    with TestClient(app) as client:
+        base, headers, scan = _scan_project(client, "Incremental equivalence")
+        scan(tmp_path)
+        for count in (1, 5, 20):
+            for i in range(count):
+                (tmp_path / f"mod{i}.py").write_text(f"def changed{i}(): return {count}\n")
+            if count == 20:
+                (tmp_path / "mod21.py").unlink()
+                (tmp_path / "mod22.py").rename(tmp_path / "renamed.py")
+            request = {"full_name": "local/" + tmp_path.name, "local_path": str(tmp_path)}
+            partial = client.post(base + "/repositories/scan-local", headers=headers, json=request).json()
+            assert partial["summary"]["files_reused"] == 25 - count - (2 if count == 20 else 0)
+            full = client.post(base + "/repositories/scan-local", headers=headers,
+                               json={**request, "force": True}).json()
+            assert full["summary"]["files_reused"] == 0
+            assert contents(partial["snapshot_id"]) == contents(full["snapshot_id"])

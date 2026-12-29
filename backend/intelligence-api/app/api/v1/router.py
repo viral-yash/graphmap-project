@@ -24,7 +24,7 @@ from app.core.security import (
 )
 from app.db.database import connect_db
 from app.parsers.frontend_links import frontend_links, frontend_http
-from app.services import scan_cache
+from app.services import maintenance, scan_cache
 from app.parsers.python_calls import PythonCalls
 from app.parsers.code_parser import (
     parse_document_content,
@@ -294,6 +294,7 @@ def project_overview(project_id: str, ctx: AccessContext = Depends(get_current_a
         doc_count = conn.execute("SELECT COUNT(*) AS c FROM documents WHERE tenant_id=? AND project_id=?", (ctx.tenant_id, project_id)).fetchone()["c"]
         job_count = conn.execute("SELECT COUNT(*) AS c FROM ingestion_jobs WHERE tenant_id=? AND project_id=?", (ctx.tenant_id, project_id)).fetchone()["c"]
         impact_count = conn.execute("SELECT COUNT(*) AS c FROM impact_analyses WHERE tenant_id=? AND project_id=?", (ctx.tenant_id, project_id)).fetchone()["c"]
+        retention = maintenance.history(conn, ctx.tenant_id, project_id)
         snap = None
         if snapshot_id:
             snap_row = conn.execute("SELECT * FROM graph_snapshots WHERE id=? AND tenant_id=?", (snapshot_id, ctx.tenant_id)).fetchone()
@@ -307,6 +308,7 @@ def project_overview(project_id: str, ctx: AccessContext = Depends(get_current_a
     return {
         "project": dict(proj) if proj else None,
         "active_snapshot": snap,
+        "retention": retention,
         "current_parser_version": PARSER_BUNDLE_VERSION,
         "stale_repositories": stale,
         "counts": {
@@ -412,6 +414,7 @@ def scan_local_repository(
         ).fetchone()
         if prior:
             repo_id = prior["id"]
+        storage_before = maintenance.usage(conn)
         previous_scope = (ctx.tenant_id, project_id, prev_snap_id)
         previous = scan_cache.previous_files(conn, previous_scope, repo_id)
         hits = scan_cache.reusable(previous, sources, package) if not req.force else set()
@@ -706,6 +709,7 @@ def scan_local_repository(
             (json.dumps(summary), done_at, job_id),
         )
 
+    maintenance.after_publish(ctx.tenant_id, project_id, job_id, summary, storage_before)
     record_audit(ctx.tenant_id, ctx.principal_id, "repo.scanned_local", "repository", repo_id, summary)
     return {"job_id": job_id, "snapshot_id": snap_id, "status": "COMPLETED", "summary": summary}
 

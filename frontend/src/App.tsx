@@ -580,6 +580,14 @@ export default function App() {
                       <div>Version: <strong>v{overview.active_snapshot.version_no}</strong> {statusBadge(overview.active_snapshot.status)}</div>
                       <div>Ontology: <code>{overview.active_snapshot.ontology_version}</code></div>
                       <div>Parser: <code>{overview.active_snapshot.parser_version}</code></div>
+                      {overview.retention && (
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          History: {overview.retention.retained} retained · {overview.retention.pinned} pinned<br />
+                          {overview.retention.keep
+                            ? `Automatic cleanup keeps ${overview.retention.keep} unpinned snapshots`
+                            : "Automatic cleanup is off"}
+                        </div>
+                      )}
                       <div className="muted" style={{ fontSize: 12 }}>
                         Published: {new Date(overview.active_snapshot.published_at).toLocaleString()}
                       </div>

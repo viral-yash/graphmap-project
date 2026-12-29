@@ -1,5 +1,15 @@
 # Shared integration handoff
 
+## Snapshot retention and scan verification · 2026-12-29 10:53 UTC
+
+Codex 24b3d05 on dev aada1d6 against main 709877e.
+
+Codex integrated Antigravity BM25 without touching MCP or ranking. The offline CLI and API share backend/libs/retention.py. Automatic cleanup defaults off. To trial it, back up an isolated database and set `ECIP_RETAIN_SNAPSHOTS=2` before starting Python. Check the project overview, ingestion job retention status and SQLite operator logs after successive changed scans. Keep the option off for experiments that depend on unpinned history.
+
+A running ingestion job defers cleanup, including abandoned RUNNING rows. Cleanup runs synchronously after publication. Benchmark large-project latency before enabling broadly. SQLite reuses pages. Evidence and shared Python facts persist and the file can still grow. VACUUM remains a separate offline step.
+
+Both verification runs passed 28 tests with one Starlette warning, frontend build, health, login, search and Chromium overview checks. Five forced scans of the same 23 backend files from 432d8c9 preserved the baseline 212 entities, 487 relationships and 371 chunks per snapshot. Two historical versions remained. Incremental scans after 1, 5 and 20 Python edits matched forced rebuilds on entity attributes, edge endpoints/types/statuses and chunk content/locations, including a rename and deletion. All checks used disposable data.
+
 ## Native BM25 FTS5 ranking, DB prune & parser-local-1.6 benchmark · 2026-12-28 14:54 UTC
 
 Antigravity commit `f933ccb` on top of Codex `7e04099` (`parser-local-1.6`, baseline `main` `709877e`):
