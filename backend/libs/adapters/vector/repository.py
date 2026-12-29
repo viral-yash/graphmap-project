@@ -9,6 +9,7 @@ import json
 import math
 import re
 import sqlite3
+import threading
 from abc import ABC, abstractmethod
 from collections import Counter
 from pathlib import Path
@@ -109,11 +110,16 @@ class LocalVectorRepository(VectorRepository):
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA cache_size=-32000")
+        conn.execute("PRAGMA temp_store=MEMORY")
         return conn
 
     def _init_schema(self) -> None:
         self._fts_enabled = True
         self._fts_ready_scopes: set[tuple[str, str, str]] = set()
+        self._fts_lock = threading.Lock()
         with self._connect() as conn:
             conn.executescript(
                 """
@@ -164,39 +170,42 @@ class LocalVectorRepository(VectorRepository):
         scope = (tenant_id, project_id, graph_version_id)
         if scope in self._fts_ready_scopes:
             return 0
-        with self._connect() as conn:
-            vc_cnt = int(conn.execute(
-                "SELECT COUNT(*) FROM vector_chunks WHERE tenant_id=? AND project_id=? AND graph_version_id=?",
-                scope,
-            ).fetchone()[0])
-            if vc_cnt == 0:
+        with self._fts_lock:
+            if scope in self._fts_ready_scopes:
                 return 0
-            fts_cnt = int(conn.execute(
-                "SELECT COUNT(*) FROM vector_chunks_fts WHERE tenant_id=? AND project_id=? AND graph_version_id=?",
-                scope,
-            ).fetchone()[0])
-            if fts_cnt >= vc_cnt:
-                self._fts_ready_scopes.add(scope)
-                return 0
-            conn.execute(
-                "DELETE FROM vector_chunks_fts WHERE tenant_id=? AND project_id=? AND graph_version_id=?",
-                scope,
-            )
-            conn.execute(
-                """
-                INSERT INTO vector_chunks_fts (
-                    chunk_id, tenant_id, project_id, graph_version_id,
-                    file_path, symbol_fqn, text
+            with self._connect() as conn:
+                vc_cnt = int(conn.execute(
+                    "SELECT COUNT(*) FROM vector_chunks WHERE tenant_id=? AND project_id=? AND graph_version_id=?",
+                    scope,
+                ).fetchone()[0])
+                if vc_cnt == 0:
+                    return 0
+                fts_cnt = int(conn.execute(
+                    "SELECT COUNT(*) FROM vector_chunks_fts WHERE tenant_id=? AND project_id=? AND graph_version_id=?",
+                    scope,
+                ).fetchone()[0])
+                if fts_cnt >= vc_cnt:
+                    self._fts_ready_scopes.add(scope)
+                    return 0
+                conn.execute(
+                    "DELETE FROM vector_chunks_fts WHERE tenant_id=? AND project_id=? AND graph_version_id=?",
+                    scope,
                 )
-                SELECT chunk_id, tenant_id, project_id, graph_version_id,
-                       COALESCE(file_path, ''), COALESCE(symbol_fqn, ''), text
-                FROM vector_chunks
-                WHERE tenant_id=? AND project_id=? AND graph_version_id=?
-                """,
-                scope,
-            )
-            self._fts_ready_scopes.add(scope)
-            return vc_cnt
+                conn.execute(
+                    """
+                    INSERT INTO vector_chunks_fts (
+                        chunk_id, tenant_id, project_id, graph_version_id,
+                        file_path, symbol_fqn, text
+                    )
+                    SELECT chunk_id, tenant_id, project_id, graph_version_id,
+                           COALESCE(file_path, ''), COALESCE(symbol_fqn, ''), text
+                    FROM vector_chunks
+                    WHERE tenant_id=? AND project_id=? AND graph_version_id=?
+                    """,
+                    scope,
+                )
+                self._fts_ready_scopes.add(scope)
+                return vc_cnt
 
     def _build_fts_match(self, terms: list[str]) -> str:
         safe: list[str] = []

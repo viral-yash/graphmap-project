@@ -10,12 +10,27 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import uuid
 from typing import Any, Optional
 
-from app.core.config import DEFAULT_MAX_DEPTH, IMPACT_MAX_DEPTH, MAX_GRAPH_EDGES, MAX_GRAPH_NODES
+from app.core.config import (
+    DEFAULT_MAX_DEPTH,
+    IMPACT_MAX_DEPTH,
+    MAX_GRAPH_EDGES,
+    MAX_GRAPH_NODES,
+    MCP_DEEP_TIMEOUT_SECONDS,
+    MCP_MAX_PAGE_SIZE,
+)
 from app.db.database import connect_db
 from app.services.flow import trace_flow
+from app.services.mcp_guards import (
+    count_tokens,
+    encode_cursor,
+    paginate_list,
+    resolve_offset,
+    validate_query_complexity,
+)
 from app.services.stores import get_active_snapshot_id, graph_repo, vector_repo
 from libs.adapters.vector.embeddings import reciprocal_rank_fusion
 from libs.adapters.vector.repository import is_test_path, query_asks_for_tests
@@ -321,7 +336,8 @@ _IMPACT_CAT_SHORT = {
 
 
 def _approx_tokens(obj: Any) -> int:
-    return len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) // 4
+    toks, _ = count_tokens(obj)
+    return toks
 
 
 def _compact_entity(e: dict[str, Any]) -> dict[str, Any]:
@@ -485,6 +501,8 @@ def search_enterprise_context(
     entity_type: Optional[str] = None,
     path_prefix: Optional[str] = None,
     limit: int = 20,
+    offset: int = 0,
+    cursor: Optional[str] = None,
     dedupe_by_file: bool = True,
     compact: bool = False,
     prefer_impl: bool = True,
@@ -496,6 +514,13 @@ def search_enterprise_context(
     max_tokens: Optional[int] = None,
 ) -> dict[str, Any]:
     request_id = str(uuid.uuid4())
+    eff_offset = resolve_offset(offset, cursor)
+    if query.strip():
+        checked = validate_query_complexity(query, limit=limit, offset=eff_offset)
+        limit = checked["limit"] or limit
+        eff_offset = checked["offset"]
+    else:
+        limit = min(max(int(limit), 1), MCP_MAX_PAGE_SIZE)
     if mode and mode in _RETRIEVAL_MODES:
         cfg = _RETRIEVAL_MODES[mode]
         if max_tokens is None:
@@ -521,7 +546,8 @@ def search_enterprise_context(
             }
         return base_empty
 
-    fetch_limit = min(limit * 3, 200) if (path_prefix or prefer_impl or not include_tests or expand_query) else limit
+    needed = eff_offset + limit
+    fetch_limit = min(max(needed * 2, limit * 3), 200) if (path_prefix or prefer_impl or not include_tests or expand_query or eff_offset > 0) else limit
     wants_tests = query_asks_for_tests(query)
 
     # 1. Exact / NL-resolved entity search (prefer implementation over test entities)
@@ -606,7 +632,7 @@ def search_enterprise_context(
                 dep_files.append(fp)
 
     raw_chunk_count = len(chunks)
-    chunks = chunks[:limit]
+    chunks, chunk_page = paginate_list(chunks, offset=eff_offset, limit=limit)
 
     # 3. Gather traceable evidence records (omit bulky raw excerpts & DB metadata in compact mode)
     ev_ids = [c["evidence_id"] for c in chunks if c.get("evidence_id")]
@@ -648,12 +674,14 @@ def search_enterprise_context(
             compact_result["related_files"] = dep_files[:15]
         # Only include actionable gaps in compact mode (omit boilerplate & skip full edge count scan)
         actionable_gaps = [g for g in base_gaps]
-        if raw_chunk_count > limit:
-            actionable_gaps.append(f"truncated:{raw_chunk_count}>{limit}")
+        if chunk_page["has_more"]:
+            actionable_gaps.append(f"truncated:{raw_chunk_count}>{eff_offset + len(chunks)}")
         if not include_tests:
             actionable_gaps.append("tests_excluded")
         if actionable_gaps:
             compact_result["coverage_gaps"] = actionable_gaps
+        if eff_offset > 0 or chunk_page["has_more"]:
+            compact_result["page"] = chunk_page
         trim_keys = ["impl_chunks", "test_chunks", "entities"] if separate_tests else ["chunks", "entities"]
         return _trim_to_token_budget(compact_result, trim_keys, max_tokens)
 
@@ -661,7 +689,7 @@ def search_enterprise_context(
         tenant_id=tenant_id,
         project_id=project_id,
         snapshot_id=snapshot_id,
-        truncated=(raw_chunk_count > limit),
+        truncated=chunk_page["has_more"],
         include_tests=include_tests,
         expanded_variants=expanded_variants,
         base_gaps=base_gaps,
@@ -678,6 +706,8 @@ def search_enterprise_context(
         "summary": summary,
         "coverage_gaps": coverage_gaps,
     }
+    if eff_offset > 0 or chunk_page["has_more"]:
+        res_full["page"] = chunk_page
     if dep_files:
         res_full["related_files"] = dep_files[:20]
     return res_full
@@ -693,9 +723,16 @@ def analyze_change_impact(
     created_by: Optional[str] = None,
     compact: bool = False,
     max_impacts: Optional[int] = None,
+    offset: int = 0,
+    cursor: Optional[str] = None,
     max_tokens: Optional[int] = None,
 ) -> dict[str, Any]:
     analysis_id = str(uuid.uuid4())
+    eff_offset = resolve_offset(offset, cursor)
+    if change_description.strip():
+        checked = validate_query_complexity(change_description, max_depth=max_depth, offset=eff_offset)
+        max_depth = checked["max_depth"] or max_depth
+        eff_offset = checked["offset"]
     snapshot_id = get_active_snapshot_id(tenant_id, project_id)
     now = utc_now_iso()
 
@@ -893,7 +930,8 @@ def analyze_change_impact(
         return result
 
     cap = max(max_impacts, 1) if max_impacts is not None else len(impacts)
-    compact_impacts = [_compact_impact(i) for i in impacts[:cap]]
+    paged_impacts, imp_page = paginate_list(impacts, offset=eff_offset, limit=cap)
+    compact_impacts = [_compact_impact(i) for i in paged_impacts]
     compact_res: dict[str, Any] = {
         "status": result["status"],
         "seeds": [
@@ -908,7 +946,9 @@ def analyze_change_impact(
             for t in tests_to_review[:20]
         ],
     }
-    if len(impacts) > cap:
+    if imp_page["has_more"] or eff_offset > 0:
+        compact_res["page"] = imp_page
+    if imp_page["has_more"]:
         compact_res["truncated"] = True
     if warnings:
         compact_res["warnings"] = warnings
@@ -923,6 +963,8 @@ def get_change_context(
     path_prefix: Optional[str] = None,
     mode: str = "balanced",
     max_files: Optional[int] = None,
+    offset: int = 0,
+    cursor: Optional[str] = None,
     include_impacts: Optional[bool] = None,
     include_callers: Optional[bool] = None,
     include_flow: Optional[bool] = None,
@@ -933,12 +975,21 @@ def get_change_context(
     prefer_impl: bool = True,
     include_tests: bool = True,
     max_tokens: Optional[int] = None,
+    timeout_seconds: Optional[float] = None,
 ) -> dict[str, Any]:
     """Single-call, mode-aware, token-budgeted edit planner for AI assistants.
 
     Modes: ``discovery`` (wide recall, tight tokens), ``balanced`` (default),
-    ``deep`` (impacts + callers + flows + snippets + 1-hop dep expansion).
+    ``deep`` (impacts + callers + flows + snippets + 1-hop dep expansion, with
+    server-side deadline protection to prevent long blocking calls).
     """
+    eff_offset = resolve_offset(offset, cursor)
+    if query.strip():
+        checked = validate_query_complexity(query, limit=max_files, offset=eff_offset)
+        eff_offset = checked["offset"]
+        if max_files is not None:
+            max_files = checked["limit"]
+
     cfg = _RETRIEVAL_MODES.get(mode, _RETRIEVAL_MODES["balanced"])
     eff_max_files = max_files if max_files is not None else cfg["max_files"]
     eff_max_tokens = max_tokens if max_tokens is not None else cfg["max_tokens"]
@@ -947,6 +998,15 @@ def get_change_context(
     eff_flow = include_flow if include_flow is not None else cfg["include_flow"]
     eff_snippets = include_snippets if include_snippets is not None else cfg["include_snippets"]
     eff_expand_deps = expand_deps if expand_deps is not None else cfg["expand_deps"]
+
+    eff_timeout = timeout_seconds if timeout_seconds is not None else (
+        MCP_DEEP_TIMEOUT_SECONDS if mode == "deep" else None
+    )
+    deadline = (time.monotonic() + eff_timeout) if (eff_timeout and eff_timeout > 0) else None
+    timed_out = False
+
+    def _expired() -> bool:
+        return deadline is not None and time.monotonic() >= deadline
 
     snapshot_id = get_active_snapshot_id(tenant_id, project_id)
     if not snapshot_id:
@@ -960,7 +1020,8 @@ def get_change_context(
         }
 
     file_cap = min(max(eff_max_files, 1), 80)
-    search_limit = min(file_cap * 3, 150)
+    needed_files = eff_offset + file_cap
+    search_limit = min(max(needed_files * 2, file_cap * 3), 150)
 
     primary_chunks = vector_repo.hybrid_search(
         tenant_id=tenant_id,
@@ -972,9 +1033,18 @@ def get_change_context(
         prefer_impl=prefer_impl,
         include_tests=include_tests,
     )
-    expanded_variants = expand_query_terms(query, max_extra_queries=2) if expand_query else []
+    expanded_variants: list[str] = []
+    if expand_query and not _expired():
+        # Keep deep mode bounded to 1 expansion variant to avoid multi-pass stalls
+        max_exp = 1 if mode == "deep" else 2
+        expanded_variants = expand_query_terms(query, max_extra_queries=max_exp)
+    elif expand_query and _expired():
+        timed_out = True
     ranked_lists: list[list[dict[str, Any]]] = [primary_chunks]
     for variant in expanded_variants:
+        if _expired():
+            timed_out = True
+            break
         vc = vector_repo.hybrid_search(
             tenant_id=tenant_id,
             project_id=project_id,
@@ -995,9 +1065,13 @@ def get_change_context(
     if path_prefix:
         raw_chunks = [c for c in raw_chunks if _matches_path_prefix(c.get("file_path"), path_prefix)]
 
-    matched_entities = resolve_entities(
-        tenant_id, project_id, snapshot_id, query, max_results=min(file_cap * 3, 40), prefer_impl=prefer_impl
-    )
+    matched_entities: list[dict[str, Any]] = []
+    if not _expired():
+        matched_entities = resolve_entities(
+            tenant_id, project_id, snapshot_id, query, max_results=min(file_cap * 3, 40), prefer_impl=prefer_impl
+        )
+    else:
+        timed_out = True
 
     symbols_by_file: dict[str, list[str]] = {}
     for e in matched_entities:
@@ -1029,7 +1103,7 @@ def get_change_context(
             impl_files.append(entry)
 
     for c in raw_chunks:
-        if len(impl_files) + len(test_files) >= file_cap:
+        if len(impl_files) + len(test_files) >= needed_files:
             break
         fp = c.get("file_path") or ""
         if not fp or fp in seen_paths:
@@ -1050,7 +1124,7 @@ def get_change_context(
 
     # Include files matched by NL-resolved symbols
     for fp, syms in symbols_by_file.items():
-        if len(impl_files) + len(test_files) >= file_cap:
+        if len(impl_files) + len(test_files) >= needed_files:
             break
         if fp in seen_paths:
             continue
@@ -1059,7 +1133,7 @@ def get_change_context(
 
     # Optional 1-hop dependency-aware file expansion
     dep_added = 0
-    if eff_expand_deps and matched_entities:
+    if eff_expand_deps and matched_entities and not _expired():
         trav = graph_repo.traverse_dependencies(
             tenant_id=tenant_id,
             project_id=project_id,
@@ -1072,16 +1146,20 @@ def get_change_context(
             max_edges=50,
         )
         for n in trav.get("nodes", []):
-            if len(impl_files) + len(test_files) >= file_cap:
+            if len(impl_files) + len(test_files) >= needed_files:
                 break
             fp = (n.get("attributes") or {}).get("path") or (n["display_name"] if n["entity_type"] == "File" else "")
             if fp and fp not in seen_paths and _matches_path_prefix(fp, path_prefix):
                 seen_paths.add(fp)
                 _add_file_entry({"file": fp, "via_dep": True}, is_test_path(fp))
                 dep_added += 1
+    elif eff_expand_deps and _expired():
+        timed_out = True
+
+    paged_impl, files_page = paginate_list(impl_files, offset=eff_offset, limit=file_cap)
 
     impacts: list[dict[str, Any]] = []
-    if eff_impacts:
+    if eff_impacts and not _expired():
         imp_res = analyze_change_impact(
             tenant_id=tenant_id,
             project_id=project_id,
@@ -1095,19 +1173,23 @@ def get_change_context(
             ref = t.get("path") or t.get("name")
             if ref and ref not in test_refs:
                 test_refs.append(ref)
+    elif eff_impacts and _expired():
+        timed_out = True
 
-    status = "OK" if (impl_files or test_files or impacts) else "INSUFFICIENT_EVIDENCE"
+    status = "OK" if (paged_impl or test_files or impacts) else "INSUFFICIENT_EVIDENCE"
     payload: dict[str, Any] = {
         "status": status,
         "mode": mode,
         "query": query,
-        "files": impl_files,
+        "files": paged_impl,
         "tests": test_files if separate_tests else test_refs[:15],
         "impacts": impacts,
     }
+    if eff_offset > 0 or files_page["has_more"]:
+        payload["page"] = files_page
     trim_keys = ["impacts", "tests", "files"]
 
-    if eff_callers:
+    if eff_callers and not _expired():
         callers_res = find_callers(
             tenant_id=tenant_id,
             project_id=project_id,
@@ -1118,8 +1200,10 @@ def get_change_context(
         if callers_res.get("direct_callers"):
             payload["callers"] = callers_res["direct_callers"]
             trim_keys.insert(0, "callers")
+    elif eff_callers and _expired():
+        timed_out = True
 
-    if eff_flow:
+    if eff_flow and not _expired():
         flow_res = trace_execution_flow(
             tenant_id=tenant_id,
             project_id=project_id,
@@ -1130,15 +1214,28 @@ def get_change_context(
         if flow_res.get("flows"):
             payload["flows"] = flow_res["flows"]
             trim_keys.insert(0, "flows")
+    elif eff_flow and _expired():
+        timed_out = True
+
+    if timed_out:
+        payload["partial"] = True
+        payload["timed_out"] = True
 
     payload = _trim_to_token_budget(payload, trim_keys, eff_max_tokens)
+    base_gaps = []
+    if timed_out:
+        base_gaps.append(
+            f"Deep mode hit timeout budget ({eff_timeout:.1f}s); returning partial results. "
+            "Narrow with path_prefix or use mode='balanced'."
+        )
     payload["coverage_gaps"] = _detect_coverage_gaps(
         tenant_id=tenant_id,
         project_id=project_id,
         snapshot_id=snapshot_id,
-        truncated=bool(payload.get("truncated")),
+        truncated=bool(payload.get("truncated") or files_page["has_more"]),
         include_tests=include_tests,
         expanded_variants=expanded_variants,
+        base_gaps=base_gaps,
     )
     return payload
 
@@ -1152,9 +1249,12 @@ def find_callers(
     include_indirect: bool = False,
     max_depth: int = 2,
     max_results: int = 30,
+    offset: int = 0,
+    cursor: Optional[str] = None,
     max_tokens: int = 1500,
 ) -> dict[str, Any]:
     """Find direct (and optionally indirect) inbound callers/dependents of a symbol or file."""
+    eff_offset = resolve_offset(offset, cursor)
     snapshot_id = get_active_snapshot_id(tenant_id, project_id)
     if not snapshot_id:
         return {"status": "INSUFFICIENT_EVIDENCE", "target": target, "direct_callers": [], "indirect_callers": []}
@@ -1239,12 +1339,15 @@ def find_callers(
     direct.sort(key=lambda x: (_FLOW_REL_PRIORITY.get(x["rel"], 9), x["from"]))
     indirect.sort(key=lambda x: (x.get("hop", 9), _FLOW_REL_PRIORITY.get(x["rel"], 9), x["from"]))
 
+    paged_direct, direct_page = paginate_list(direct, offset=eff_offset, limit=max_results)
     payload: dict[str, Any] = {
         "status": "OK",
         "target": _compact_entity(root),
         "total_callers": len(direct) + len(indirect),
-        "direct_callers": direct[:max_results],
+        "direct_callers": paged_direct,
     }
+    if eff_offset > 0 or direct_page["has_more"]:
+        payload["page"] = direct_page
     trim_keys = ["direct_callers"]
     if include_indirect:
         payload["indirect_callers"] = indirect[:max_results]
@@ -1253,7 +1356,7 @@ def find_callers(
         payload["coverage_note"] = (
             "No inbound CALLS/DEPENDS_ON/REFERENCES edges recorded for this target in the active snapshot."
         )
-    if trav.get("truncated"):
+    if trav.get("truncated") or direct_page["has_more"]:
         payload["truncated"] = True
     return _trim_to_token_budget(payload, trim_keys, max_tokens)
 
