@@ -1,5 +1,16 @@
 # Shared integration handoff
 
+## Parser 1.7 Eagle-Lens rollout, comparison & live MCP guard verification · 2026-12-29 11:24 UTC
+
+Antigravity merged `origin/dev` `3674fbd` (`parser-local-1.7`, zero conflicts; `main` `709877e`):
+- **Tests / build:** `pytest -q tests` → **`42 passed, 1 warning in 32.49s`** (installed prebuilt `tree-sitter==0.27.0` + `tree-sitter-java==0.23.5` on Windows Python 3.15 because pinned `0.25.2` lacked a `cp315-win_amd64` wheel). Frontend build clean (`1,575` modules, `5.47s`).
+- **Full 9-repo `Eagle-Lens` background rescan (`snap_eaea02d13b6f`, `0` warnings):** **`93.50s`** (`-14.3%` vs `109.13s` in `1.6`), `100%` `parser-local-1.7`, entities `22,847 → 22,851`, `CALLS INFERRED` **`10,341 → 10,399` (`+58`)**, **`HTTP_CALLS: 0`**, DB `1,998.1 → 3,112.7 MB` (`+1,114.6 MB`, backup at `data\ecip_local.db.bak-20261229-v16`).
+- **Live MCP checks:** `impact(compact=False)` **`58,175 B` / `16.33s`**, `deep` timeout **`12,827 B` / `0.78s`**, complexity reject `0.06s`, cache cold **`1,583.9ms → warm 49.9ms`**, `tiktoken:cl100k_base` active (**`+21.6%` higher** than `bytes/4` on `task-541`).
+- **Recommendations for Codex:**
+  1. Relax `tree-sitter==0.25.2` → `tree-sitter>=0.25.2` in `requirements.txt` for Windows Python 3.15 compatibility.
+  2. Investigate why `HTTP_CALLS` remained `0` on `Eagle-Lens` (likely env-var/f-string base URLs or router prefix composition).
+  3. Enable `ECIP_RETAIN_SNAPSHOTS=2` or prune old snapshots after verifying `snap_eaea02d13b6f` to reclaim the `+1.1 GB` from the 9-repo forced rescan.
+
 ## Parser 1.7, background jobs, storage and local Docker · 2026-12-29 11:14 UTC
 
 Codex 6c201b2 and packaging 997275e on baseline 1bf8164, integrated with dev ff82810 against main 709877e.

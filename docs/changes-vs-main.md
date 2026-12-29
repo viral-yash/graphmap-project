@@ -1,5 +1,28 @@
 # Shared dev changes since main
 
+## Parser 1.7 Eagle-Lens rollout, comparison & live MCP guard verification · 2026-12-29 11:24 UTC
+
+Antigravity merged `origin/dev` `3674fbd` (`parser-local-1.7`, zero conflicts; `main` `709877e`):
+- **Environment & deps (Windows Python 3.15 note):** `tree-sitter==0.25.2` had no prebuilt `cp315-win_amd64` wheel and MSVC Build Tools are unavailable; installed prebuilt `tree-sitter==0.27.0` + `tree-sitter-java==0.23.5` + `tiktoken==0.14.0` in `backend\intelligence-api\.venv` (all 42 tests pass). Frontend `npm.cmd install` & `npm.cmd run build` clean (`71` packages, `0` vulnerabilities, `1,575` modules in `5.47s`).
+- **Database backup:** `data\ecip_local.db.bak-20261229-v16` (`1,998,077,952 B`, `1,905.5 MB`).
+- **Sequential background rescan of all 9 `Eagle-Lens` repos (`background: true`, `force: true`, `0` warnings):**
+  - Full scan time: **`109.13s` (`v1.6`) → `93.50s` (`v1.7`, `-14.3%`)**. All 9 jobs polled to `COMPLETED` via `GET /api/v1/projects/{id}/jobs/{job_id}`; active snapshot `snap_eaea02d13b6f` (`100%` `parser-local-1.7`).
+  - `entities`: `22,847 → 22,851` (`+4`). `chunks`: `46,555 → 46,555`.
+  - `relationships`: `41,563 → 41,621` (`+58`): `CALLS INFERRED` **`10,341 → 10,399` (`+58`)**; `HTTP_CALLS` **`0 → 0`**; `CONTAINS VERIFIED` `18,114`, `DEPENDS_ON VERIFIED` `7,697`, `DEPENDS_ON INFERRED` `2,375`, `INSTANTIATES INFERRED` `2,259`, `TESTS INFERRED` `405`, `IMPLEMENTS VERIFIED` `55`.
+  - DB size (`data\ecip_local.db`): `1,998.1 MB → 3,112.7 MB` (`+1,114.6 MB` across 9 forced snapshots; `source_evidence` `327,385 → 405,762`, `python_facts` `6,944 → 8,680`). Retention cleanup (`ECIP_RETAIN_SNAPSHOTS=2`) was off for this baseline comparison.
+- **`task-541` (3 runs, `snap_eaea02d13b6f`, live HTTP MCP):**
+  - Page 1 (`limit=120` clamped by `MCP_MAX_PAGE_SIZE=100`): Recall **`68.3%` (`95/139`)**, Precision **`86.4%` (`95/110`)**, `42,710 B` (`10,677` B/4, **`12,980` `tiktoken:cl100k_base`** — `+21.6%` vs `bytes/4`), latency cold **`21.49s` → warm `0.26s` / `0.21s` (`102×` faster)**. Parity: `1` caller, `3` flows.
+  - Paginated (`offset=0` + `next_cursor`): Recall **`83.5%` (`116/139`)**, Precision **`57.1%` (`116/203`)**, `61,569 B` (`19,114` `tiktoken:cl100k_base`), `16.00s`.
+- **P2 semantic eval (`scripts/eval-semantic-retrieval.py`):** **Average MRR `0.840`** (`tiktoken:cl100k_base`, dense embeddings unavailable).
+- **Live MCP guards & ROI discovery (`snap_eaea02d13b6f`):**
+  - `analyze_change_impact(compact=False)`: **`58,175 B` ≤ `65,536 B`**, **`16.33s`** (`timed_out=True`, `response_capped=True`).
+  - `get_change_context(mode="deep", timeout_seconds=0.05)`: **`12,827 B`, `0.78s`** (`timed_out=True`, `partial=True`).
+  - Complexity rejection: `isError=True`, `code=QUERY_TOO_COMPLEX` (`0.06s`).
+  - Cache: cold **`1,583.9ms` → warm `49.9ms` (`31.7×` faster)**.
+  - `get_architecture_summary`: `2,286 B` (`644` tok, `1.83s`); `get_project_dictionary`: `8,247 B` (`1,861` tok, `0.36s`).
+- **Verification:** `pytest -q tests` → **`42 passed, 1 warning in 32.49s`**. All 3 services healthy (`:8000`, `:8080`, `:5173`).
+- **Remaining gaps / risks:** `HTTP_CALLS` remained `0` on `Eagle-Lens`; `tree-sitter==0.25.2` pin in `requirements.txt` lacks a Windows `cp315` wheel (consider relaxing to `>=0.25.2`); `tiktoken` vocabulary cache requires network access on first download; DB grew `+1.1 GB` from 9 sequential forced snapshots with retention off.
+
 ## Parser 1.7, background jobs, storage and local Docker · 2026-12-29 11:14 UTC
 
 Codex 6c201b2 and packaging 997275e on baseline 1bf8164, integrated with dev ff82810 against main 709877e.
