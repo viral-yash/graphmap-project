@@ -20,6 +20,7 @@ from app.core.config import (
     MAX_GRAPH_EDGES,
     MAX_GRAPH_NODES,
     MCP_DEEP_TIMEOUT_SECONDS,
+    MCP_IMPACT_TIMEOUT_SECONDS,
     MCP_MAX_PAGE_SIZE,
 )
 from app.db.database import connect_db
@@ -726,6 +727,7 @@ def analyze_change_impact(
     offset: int = 0,
     cursor: Optional[str] = None,
     max_tokens: Optional[int] = None,
+    timeout_seconds: Optional[float] = None,
 ) -> dict[str, Any]:
     analysis_id = str(uuid.uuid4())
     eff_offset = resolve_offset(offset, cursor)
@@ -733,6 +735,9 @@ def analyze_change_impact(
         checked = validate_query_complexity(change_description, max_depth=max_depth, offset=eff_offset)
         max_depth = checked["max_depth"] or max_depth
         eff_offset = checked["offset"]
+    eff_timeout = timeout_seconds if timeout_seconds is not None else MCP_IMPACT_TIMEOUT_SECONDS
+    deadline = (time.monotonic() + eff_timeout) if (eff_timeout and eff_timeout > 0) else None
+    timed_out = False
     snapshot_id = get_active_snapshot_id(tenant_id, project_id)
     now = utc_now_iso()
 
@@ -787,6 +792,10 @@ def analyze_change_impact(
         )
     else:
         for seed in seed_entities[:3]:
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                warnings.append(f"Impact analysis hit timeout budget ({eff_timeout:.1f}s); returning partial results.")
+                break
             trav = graph_repo.traverse_dependencies(
                 tenant_id=tenant_id,
                 project_id=project_id,
@@ -796,8 +805,12 @@ def analyze_change_impact(
                 max_depth=min(max(max_depth, 1), IMPACT_MAX_DEPTH),
                 max_nodes=MAX_GRAPH_NODES,
                 max_edges=MAX_GRAPH_EDGES,
+                deadline=deadline,
             )
-            if trav["truncated"]:
+            if trav.get("timed_out"):
+                timed_out = True
+                warnings.append(f"Graph traversal hit timeout budget ({eff_timeout:.1f}s); results are partial.")
+            elif trav["truncated"]:
                 warnings.append("Graph traversal hit server-side node/edge cap; results may be partial.")
 
             for n in trav["nodes"]:
@@ -904,6 +917,9 @@ def analyze_change_impact(
         "evidence": evidence_map,
         "created_at": now,
     }
+    if timed_out:
+        result["timed_out"] = True
+        result["partial"] = True
 
     with connect_db() as conn:
         conn.execute(
@@ -948,8 +964,11 @@ def analyze_change_impact(
     }
     if imp_page["has_more"] or eff_offset > 0:
         compact_res["page"] = imp_page
-    if imp_page["has_more"]:
+    if imp_page["has_more"] or timed_out:
         compact_res["truncated"] = True
+    if timed_out:
+        compact_res["timed_out"] = True
+        compact_res["partial"] = True
     if warnings:
         compact_res["warnings"] = warnings
     return _trim_to_token_budget(compact_res, ["impacts", "tests"], max_tokens)
@@ -1144,6 +1163,7 @@ def get_change_context(
             max_depth=1,
             max_nodes=30,
             max_edges=50,
+            deadline=deadline,
         )
         for n in trav.get("nodes", []):
             if len(impl_files) + len(test_files) >= needed_files:

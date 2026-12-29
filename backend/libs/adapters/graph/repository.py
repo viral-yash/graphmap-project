@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from abc import ABC, abstractmethod
 from collections import deque
 from pathlib import Path
@@ -59,6 +60,7 @@ class GraphRepository(ABC):
         max_depth: int = 3,
         max_nodes: int = 200,
         max_edges: int = 400,
+        deadline: Optional[float] = None,
     ) -> dict[str, Any]: ...
 
     @abstractmethod
@@ -339,6 +341,7 @@ class LocalGraphRepository(GraphRepository):
         max_depth: int = 3,
         max_nodes: int = 200,
         max_edges: int = 400,
+        deadline: Optional[float] = None,
     ) -> dict[str, Any]:
         # Clamp depth and limits server-side (SRS Section 9.4)
         max_depth = min(max(max_depth, 1), 5)
@@ -352,13 +355,14 @@ class LocalGraphRepository(GraphRepository):
         )
         if not allowed_types:
             root = self.get_entity(tenant_id, project_id, graph_version_id, entity_id)
-            return {"root": root, "nodes": [root] if root else [], "edges": [], "paths": [], "truncated": False}
+            return {"root": root, "nodes": [root] if root else [], "edges": [], "paths": [], "truncated": False, "timed_out": False}
 
         rel_placeholders = ",".join("?" for _ in allowed_types)
         visited_nodes: dict[str, dict[str, Any]] = {}
         visited_edges: dict[str, dict[str, Any]] = {}
         paths: list[dict[str, Any]] = []
         truncated = False
+        timed_out = False
 
         with self._connect() as conn:
             root_row = conn.execute(
@@ -426,11 +430,19 @@ class LocalGraphRepository(GraphRepository):
             )
 
             while queue:
+                if deadline is not None and time.monotonic() >= deadline:
+                    truncated = True
+                    timed_out = True
+                    break
                 curr_id, depth, node_path, edge_path = queue.popleft()
                 if depth >= max_depth:
                     continue
 
                 for neighbor_id, edge in _fetch_neighbors(curr_id):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        truncated = True
+                        timed_out = True
+                        break
                     if len(visited_edges) >= max_edges or len(visited_nodes) >= max_nodes:
                         truncated = True
                         break
@@ -457,6 +469,8 @@ class LocalGraphRepository(GraphRepository):
                             }
                         )
                         queue.append((neighbor_id, depth + 1, new_node_path, new_edge_path))
+                if timed_out:
+                    break
 
         return {
             "root": root,
@@ -464,6 +478,7 @@ class LocalGraphRepository(GraphRepository):
             "edges": list(visited_edges.values()),
             "paths": paths,
             "truncated": truncated,
+            "timed_out": timed_out,
         }
 
     def delete_snapshot(

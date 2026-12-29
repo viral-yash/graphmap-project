@@ -107,6 +107,7 @@ MCP_TOOLS = [
                 "offset": {"type": "integer", "default": 0},
                 "cursor": {"type": "string"},
                 "max_tokens": {"type": "integer"},
+                "timeout_seconds": {"type": "number"},
             },
             "required": ["project_id", "change_description"],
         },
@@ -335,6 +336,7 @@ def handle_mcp_rpc(
                     offset=int(args.get("offset", 0)),
                     cursor=args.get("cursor"),
                     max_tokens=int(args["max_tokens"]) if args.get("max_tokens") is not None else None,
+                    timeout_seconds=float(args["timeout_seconds"]) if args.get("timeout_seconds") is not None else None,
                 )
             elif name == "get_evidence":
                 ev_id = str(args.get("evidence_id", ""))

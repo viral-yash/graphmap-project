@@ -133,3 +133,42 @@ def test_retrieval_cache_ttl_expiry() -> None:
     assert cache.get("t", "p", "s", "tool", {"q": "x"})[0] is True
     time.sleep(0.08)
     assert cache.get("t", "p", "s", "tool", {"q": "x"}) == (False, None)
+
+
+def test_count_tokens_uses_tiktoken_when_installed() -> None:
+    toks, method = count_tokens("def create_manage_engine_ticket(payload: dict) -> str: return 'ok'")
+    assert method == "tiktoken:cl100k_base"
+    assert toks > 0
+
+
+def test_traverse_dependencies_honors_expired_deadline(tmp_path: Path) -> None:
+    from libs.adapters.graph.repository import LocalGraphRepository
+
+    repo = LocalGraphRepository(tmp_path / "g.db")
+    for eid in ("n1", "n2"):
+        repo.upsert_entity({
+            "versioned_entity_key": f"t:p:s:{eid}",
+            "tenant_id": "t",
+            "project_id": "p",
+            "graph_version_id": "s",
+            "entity_id": eid,
+            "canonical_key": eid,
+            "entity_type": "Function",
+            "display_name": eid,
+            "source_system": "git",
+            "created_at": "2026-01-01T00:00:00Z",
+        })
+    repo.upsert_relationship({
+        "relationship_id": "r1",
+        "tenant_id": "t",
+        "project_id": "p",
+        "graph_version_id": "s",
+        "source_entity_id": "n1",
+        "target_entity_id": "n2",
+        "relationship_type": "CALLS",
+        "verification_status": "INFERRED",
+    })
+    res = repo.traverse_dependencies("t", "p", "s", "n1", max_depth=3, deadline=time.monotonic() - 1.0)
+    assert res["timed_out"] is True
+    assert res["truncated"] is True
+    assert res["paths"] == []
