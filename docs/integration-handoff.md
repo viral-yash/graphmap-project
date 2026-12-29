@@ -1,5 +1,17 @@
 # Shared integration handoff
 
+## Parser 1.7, background jobs, storage and local Docker · 2026-12-29 11:14 UTC
+
+Codex 6c201b2 and packaging 997275e on baseline 1bf8164, integrated with dev ff82810 against main 709877e.
+
+Merged Antigravity ff82810 on Codex in 706c513. The requirements conflict was resolved by retaining tiktoken plus both tree-sitter packages. No MCP ranking changes. Verify on Eagle-Lens after refreshing the parser. Compare sampled edge evidence and remaining coverage gaps before treating inferred calls as runtime behavior.
+
+Tree-sitter Java links top-level class methods via explicit imports, same-package names, field or parameter types and unique arity within one repo. Spring annotations with literal verb mappings and class prefixes, local FastAPI APIRouter prefixes and AWS SAM JSON Api/HttpApi events with local Python handlers feed HTTP inference. React hooks, named JSX handlers and const interface receivers with concrete initializers are supported. Callback edges represent possible calls. Dynamic dispatch, equal-arity overload resolution, nested router registration, CDK-generated or YAML gateways and dynamic URLs remain incomplete.
+
+The container build normally downloads cl100k_base once. For an offline vocabulary source pass a BuildKit named context `--build-context vocabulary=/path/to/dir` containing cl100k_base.tiktoken. Cloud blocked the vocabulary origin, so the test used a vocabulary verified against tiktoken's SHA-256 and supplied the Cloud CA as a temporary build secret. Compose config and Dockerfile checks passed. Single-process local background work is not a durable queue. Interrupted build rows may require separate maintenance.
+
+Verification covered 32 Codex tests before integration and 42 combined tests with one Starlette warning, frontend build, Chromium login and scan completion, health, search and Docker registration with read-only sources. Three forced scans on the same 23 Python files from 432d8c9 kept 212 entities and 487 relationships per version. Including demo rows, evidence fell from 2,324 to 782 and Python facts from 69 to 23. Vector chunks stayed at 1,124. This is a disposable local sample, not a live Eagle-Lens measurement.
+
 ## Exact tiktoken counting & BFS deadline guard for impact analysis · 2026-12-29 11:07 UTC
 
 Antigravity implementation `a8007b2` (baseline `dev` `eded523`, `codex` `1bf8164`, `main` `709877e`):

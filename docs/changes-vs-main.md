@@ -1,5 +1,25 @@
 # Shared dev changes since main
 
+## Parser 1.7, background jobs, storage and local Docker · 2026-12-29 11:14 UTC
+
+Codex 6c201b2 and packaging 997275e on baseline 1bf8164, integrated with dev ff82810 against main 709877e.
+
+Update the Python environment with `python -m pip install -r backend/intelligence-api/requirements.txt`, run `npm ci` and `npm run build` in frontend, restart, then rescan existing repositories once. New snapshots share unchanged evidence and Python facts by parser, package and content fingerprint. Graph and chunk rows are still per-snapshot. No automatic historical rewrite.
+
+The UI submits a background scan and polls the project job endpoint. Existing API clients retain synchronous behavior. Set `background: true` in the scan-local request to get a queued job ID, then poll `GET /api/v1/projects/{project_id}/jobs/{job_id}`. Read summary.snapshot_id on completion. One local process admits one scan per project and up to four projects at once. A competing request receives HTTP 409. Restart marks interrupted jobs failed. Retry manually.
+
+For a standalone local pilot, use Docker Compose v2 with BuildKit from the repository root. In PowerShell on a trusted workstation run:
+
+```powershell
+$env:ECIP_TOKEN_SECRET = python -c "import secrets; print(secrets.token_urlsafe(48))"
+$env:ECIP_SOURCE_DIR = (Resolve-Path 'C:\approved-repositories').Path
+docker compose up --build -d
+```
+
+Replace the path with a parent folder containing only approved repositories. Keep the secret private and stable across restarts. Stop any existing listener on port 5173 first. Open http://127.0.0.1:5173 and register a local account. Enter /sources/repo-name in Sources & Repos, preserving the package directory name. UID 10001 must have read access. The source mount is read-only. SQLite persists in a named volume. The image uses standalone Python auth, bundled React UI and MCP without the Java control plane or demo accounts. Local registration is open. Keep it loopback-only and use a trusted single-user host. Never mount private directories unrelated to scanning.
+
+Verification covered 32 Codex tests before integration and 42 combined tests with one Starlette warning, frontend build, Chromium login and scan completion, health, search and Docker registration with read-only sources. Three forced scans on the same 23 Python files from 432d8c9 kept 212 entities and 487 relationships per version. Including demo rows, evidence fell from 2,324 to 782 and Python facts from 69 to 23. Vector chunks stayed at 1,124. This is a disposable local sample, not a live Eagle-Lens measurement.
+
 ## Exact tiktoken counting & BFS deadline guard for impact analysis · 2026-12-29 11:07 UTC
 
 Antigravity implementation `a8007b2` (baseline `dev` `eded523`, `codex` `1bf8164`, `main` `709877e`):
