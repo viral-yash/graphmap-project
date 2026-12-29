@@ -1,5 +1,25 @@
 # Shared dev changes since main
 
+## MCP hard size limits, deep timeout, complexity guards, pagination, caching & concurrency · 2026-12-29 11:03 UTC
+
+Antigravity implementation `fd5e4ba` merged cleanly with Codex `1bf8164` (baseline `main` `709877e`, `dev` `aada1d6` → `1bf8164`):
+- **P0 — Hard response-size limits across ALL MCP tools (`app/services/mcp_guards.py`, `app/mcp/server.py`, `app/core/config.py`):** Added `enforce_response_budget()` enforcing env-configurable `ECIP_MCP_MAX_RESPONSE_BYTES` (default `65,536 B`) and `ECIP_MCP_MAX_RESPONSE_TOKENS` (default `16,000`) on every tool including `compact=False`. Preserves small payloads verbatim; trims largest collections/dicts/strings when exceeded with `truncated`, `response_capped`, `original_bytes`, `max_bytes`, and `pagination_hint`.
+- **P0 — Deep-mode timeout protection (`app/services/retrieval_service.py`):** Added stage-level deadline checks (`ECIP_MCP_DEEP_TIMEOUT_SECONDS`, default `15.0s`) and optional `timeout_seconds` argument on `get_change_context`. Caps deep-mode query expansion to 1 variant and returns partial results with `partial: true`, `timed_out: true`, and actionable `coverage_gaps` instead of blocking for minutes.
+- **P0 — Query complexity limits (`validate_query_complexity`):** Rejects queries over `500` chars, `> 16` distinct terms, or excessive repeated characters (`isError: true`, `code: QUERY_TOO_COMPLEX`); clamps `max_depth` (`[1, 5]`), `limit` (`[1, 100]`), and `offset` (`>= 0`).
+- **P0 — Pagination & progressive retrieval:** Added `offset` and opaque `cursor` (`next_offset`, `next_cursor`, `has_more`, `total`) on `search_enterprise_context`, `analyze_change_impact` (compact), `get_change_context`, and `find_callers`.
+- **P1 — Model-compatible token counting (`count_tokens`):** Uses `tiktoken` (`ECIP_TOKEN_ENCODING=cl100k_base`) when installed; otherwise returns honest `approx:bytes_per_4` method label (never mislabels approximations as exact billed tokens).
+- **P1 — Scoped retrieval cache (`RetrievalCache`):** Thread-safe LRU+TTL cache (`256` entries, `60s` TTL) keyed strictly by `(tenant_id, project_id, snapshot_id, tool_name, args)`. Zero cross-tenant leakage; auto-invalidated on new snapshot publication. Skips caching `timed_out`/`partial`/`isError` results.
+- **P1 — Concurrent request optimization:** Added `PRAGMA busy_timeout=30000`, `synchronous=NORMAL`, `cache_size=-32000`, `temp_store=MEMORY` in `database.py`, `graph/repository.py`, and `vector/repository.py`, plus thread-safe `self._fts_lock` in `LocalVectorRepository.ensure_fts_indexed()`.
+- **P2 — Semantic retrieval eval harness (`scripts/eval-semantic-retrieval.py`):** Conceptual-query evaluator reporting Recall/Precision@K, MRR, token count/method, latency, and explicit dense-backend status (`Eagle-Lens` lexical baseline: **Average MRR `0.840`**, dense embeddings reported unavailable).
+- **Live authenticated HTTP MCP checks (`Eagle-Lens` `snap_1ec4ac445884`):**
+  - `analyze_change_impact(compact=False)`: **`53,442 B` ≤ `65,536 B`** (`response_capped=True`, down from `783,271 B`, **-93.2%**; note: traversal took `101.11s` before capping).
+  - `get_change_context(mode="deep", timeout_seconds=0.05)`: **`timed_out=True`, `partial=True`, `12,827 B`, `2.97s`** (no 3m0s stall).
+  - Query complexity rejection: `isError=True`, `code=QUERY_TOO_COMPLEX` (`45.0ms`).
+  - Retrieval cache: cold **`3,567.9ms` → warm `61.7ms` (57.8× faster)**.
+  - Pagination: `p1=5`, `p2=5`, `overlap=0`, `cursor=True`.
+- **Combined verification (`fd5e4ba` + Codex `1bf8164`):** `pytest -q tests` → **36 passed, 1 warning in 67.36s** (8 new `test_mcp_guards.py` tests + 2 Codex retention tests). `npm.cmd run build` → **succeeded** (`1,575` modules, `11.21s`).
+- **Known limitations:** `tiktoken` is not installed in `.venv` so token counts report `approx:bytes_per_4`. `analyze_change_impact(compact=False)` still performs up to 3 deep traversals before capping (`101.11s` observed); adding a traversal deadline guard is recommended next. Uncommitted `frontend/vite.config.ts` tunnel preview edit preserved untouched.
+
 ## Snapshot retention and scan verification · 2026-12-29 10:53 UTC
 
 Codex 24b3d05 on dev aada1d6 against main 709877e.
