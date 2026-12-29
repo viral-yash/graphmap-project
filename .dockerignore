@@ -1,0 +1,17 @@
+**
+!frontend/
+!frontend/package*.json
+!frontend/src/**
+!frontend/index.html
+!frontend/tsconfig*.json
+!frontend/vite.config.ts
+!frontend/scripts/imports.cjs
+!backend/
+!backend/libs/**
+!backend/intelligence-api/
+!backend/intelligence-api/app/**
+!backend/intelligence-api/requirements.txt
+!scripts/prune_snapshots.py
+**/__pycache__
+**/*.pyc
+**/.env*

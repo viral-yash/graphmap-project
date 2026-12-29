@@ -17,6 +17,10 @@ const checker = program.getTypeChecker();
 const refs = [], calls = [], http = [], definitions = [];
 
 function definition(node) {
+  if ((ts.isArrowFunction(node) || ts.isFunctionExpression(node)) &&
+      ts.isCallExpression(node.parent) && hook(node.parent) === "useCallback" &&
+      ts.isVariableDeclaration(node.parent.parent) && ts.isIdentifier(node.parent.parent.name) &&
+      ts.isSourceFile(node.parent.parent.parent.parent.parent)) return node.parent.parent.name.text;
   if (ts.isMethodDeclaration(node) && node.body && ts.isIdentifier(node.name) &&
       ts.isClassDeclaration(node.parent) && node.parent.name && ts.isSourceFile(node.parent.parent))
     return node.parent.name.text + "." + node.name.text;
@@ -25,6 +29,38 @@ function definition(node) {
   if ((ts.isArrowFunction(node) || ts.isFunctionExpression(node)) &&
       ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name) &&
       ts.isSourceFile(node.parent.parent.parent.parent)) return node.parent.name.text;
+}
+
+// Follow statically bound functions and const interface values with concrete initializers.
+function resolved(expr) {
+  let symbol = checker.getSymbolAtLocation(expr);
+  if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  return symbol?.valueDeclaration;
+}
+
+function callTarget(expr) {
+  let decl = resolved(expr);
+  if (decl && ts.isMethodSignature(decl) && ts.isPropertyAccessExpression(expr)) {
+    const value = resolved(expr.expression);
+    if (!value || !ts.isVariableDeclaration(value) || !value.initializer ||
+        !(value.parent.flags & ts.NodeFlags.Const)) return;
+    decl = checker.getTypeAtLocation(value.initializer).getProperty(expr.name.text)?.valueDeclaration;
+  }
+  if (decl && ts.isVariableDeclaration(decl)) {
+    decl = decl.initializer;
+    if (decl && ts.isCallExpression(decl) && hook(decl) === "useCallback") decl = decl.arguments[0];
+  }
+  return decl;
+}
+
+function hook(call) {
+  return call.expression.getText().replace(/^React\./, "");
+}
+
+function recordCall(path, owner, expr) {
+  const decl = callTarget(expr);
+  const name = decl && definition(decl);
+  if (name) calls.push([path, owner, decl.getSourceFile().fileName, name]);
 }
 
 function request(node) {
@@ -60,8 +96,13 @@ for (const file of program.getSourceFiles()) {
   const path = file.fileName;
   function visit(node, owner) {
     if (ts.isFunctionLike(node)) {
+      const enclosing = owner;
       owner = definition(node);
-      if (owner) definitions.push([path, owner, file.getLineAndCharacterOfPosition(node.getStart()).line + 1]);
+      if (!owner && enclosing && (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) &&
+          ts.isCallExpression(node.parent) && node.parent.arguments[0] === node &&
+          ["useEffect", "useMemo", "useCallback", "useLayoutEffect"].includes(hook(node.parent))) {
+        owner = enclosing;
+      } else if (owner) definitions.push([path, owner, file.getLineAndCharacterOfPosition(node.getStart()).line + 1]);
     }
     let spec;
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
@@ -73,13 +114,14 @@ for (const file of program.getSourceFiles()) {
       if (owner) {
         const route = request(node);
         if (route) http.push([path, owner, route]);
-        let symbol = checker.getSymbolAtLocation(node.expression);
-        if (symbol && (symbol.flags & ts.SymbolFlags.Alias)) symbol = checker.getAliasedSymbol(symbol);
-        const decl = symbol?.valueDeclaration;
-        const target = decl && definition(ts.isVariableDeclaration(decl) && decl.initializer ? decl.initializer : decl);
-        if (target) calls.push([path, owner, decl.getSourceFile().fileName, target]);
+        recordCall(path, owner, node.expression);
+        if (["useEffect", "useMemo", "useLayoutEffect"].includes(hook(node)) && node.arguments.length)
+          recordCall(path, owner, node.arguments[0]);
       }
     }
+    if (owner && ts.isJsxAttribute(node) && /^on[A-Z]/.test(node.name.getText()) &&
+        node.initializer && ts.isJsxExpression(node.initializer) && node.initializer.expression)
+      recordCall(path, owner, node.initializer.expression);
     if (spec && ts.isStringLiteral(spec) && /^\.\.?\//.test(spec.text)) refs.push([path, spec.text]);
     ts.forEachChild(node, child => visit(child, owner));
   }

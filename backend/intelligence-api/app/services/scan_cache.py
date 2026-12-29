@@ -12,7 +12,7 @@ def inventory(root, warnings):
     sources = {}
     unsupported = 0
     for path in root.rglob("*"):
-        if path.is_dir() or any(part in IGNORED for part in path.parts):
+        if path.is_symlink() or path.is_dir() or any(part in IGNORED for part in path.parts):
             continue
         if len(sources) >= MAX_SCAN_FILES:
             warnings.append(f"Reached local scan cap of {MAX_SCAN_FILES} files.")

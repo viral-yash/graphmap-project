@@ -129,6 +129,16 @@ def parse_python_file(
     except SyntaxError:
         return {"entities": entities, "relationships": relationships, "chunks": chunks, "evidence": evidence, "warning": f"SyntaxError parsing {rel_path}"}
 
+    prefixes = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call):
+            factory = stmt.value.func
+            if getattr(factory, "id", getattr(factory, "attr", "")) == "APIRouter":
+                for kw in stmt.value.keywords:
+                    if kw.arg == "prefix" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                        for target in stmt.targets:
+                            if isinstance(target, ast.Name):
+                                prefixes[target.id] = kw.value.value.rstrip("/")
     is_test_file = "test" in Path(rel_path).name.lower()
 
     # ast.walk visits parents before children, including through control-flow blocks.
@@ -235,6 +245,7 @@ def parse_python_file(
                         if method in ("GET", "POST", "PUT", "DELETE", "PATCH") and dec.args:
                             route_path = getattr(dec.args[0], "value", None)
                             if isinstance(route_path, str):
+                                route_path = prefixes.get(getattr(dec.func.value, "id", None), "") + route_path
                                 ep_key = make_canonical_key(tenant_id, "github", "endpoint", f"{repo_id}:{method}:{route_path}")
                                 ep_id = _stable_id("ent", ep_key)
                                 entities.append({

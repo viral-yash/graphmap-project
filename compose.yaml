@@ -1,0 +1,23 @@
+services:
+  ecip:
+    build: .
+    ports:
+      - "127.0.0.1:5173:8000"
+    environment:
+      ECIP_TOKEN_SECRET: ${ECIP_TOKEN_SECRET:?Set a private random signing secret}
+      ECIP_RETAIN_SNAPSHOTS: ${ECIP_RETAIN_SNAPSHOTS:-}
+    volumes:
+      - ecip-data:/data
+      - type: bind
+        source: ${ECIP_SOURCE_DIR:?Select a directory of approved repositories}
+        target: /sources
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  ecip-data:

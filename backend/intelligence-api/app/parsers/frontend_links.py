@@ -102,6 +102,23 @@ def frontend_http(db, scope):
         # Match template parameters by segment, independent of the local variable name.
         normalized = re.sub(r"(?<=/)\{[A-Za-z_]\w*\}(?=/|$)", "{}", name)
         handlers[normalized].add(handler)
+    gateways = db.execute("""
+        SELECT source_resource_id,json_extract(attributes_json,'$.gateway_routes') FROM graph_entities
+        WHERE tenant_id=? AND project_id=? AND graph_version_id=? AND entity_type='File'
+          AND json_type(attributes_json,'$.gateway_routes')='array'
+    """, scope).fetchall()
+    if gateways:
+        functions = defaultdict(set)
+        for repo, path, name, entity in db.execute("""
+            SELECT source_resource_id,json_extract(attributes_json,'$.path'),display_name,entity_id
+            FROM graph_entities WHERE tenant_id=? AND project_id=? AND graph_version_id=?
+              AND entity_type='Function' AND json_extract(attributes_json,'$.language')='python'
+        """, scope):
+            functions[repo, path, name].add(entity)
+        for repo, routes in gateways:
+            for route, path, name in json.loads(routes):
+                normalized = re.sub(r"(?<=/)\{[A-Za-z_]\w*\}(?=/|$)", "{}", route)
+                handlers[normalized].update(functions[repo, path, name])
     for source in db.execute("""
         SELECT * FROM graph_entities WHERE tenant_id=? AND project_id=? AND graph_version_id=?
         AND entity_type='Function' AND json_type(attributes_json,'$.http_routes')='array'
@@ -111,3 +128,33 @@ def frontend_http(db, scope):
             targets = handlers[route]
             if len(targets) == 1:
                 yield _link(source, next(iter(targets)), attrs["http_evidence"], "HTTP_CALLS")
+
+
+def gateway_routes(path, text):
+    """Resolve literal AWS SAM API Gateway events to repository-relative Python handlers."""
+    try:
+        template = json.loads(text)
+    except (ValueError, RecursionError):
+        return
+    resources = template.get("Resources") if isinstance(template, dict) else None
+    if not isinstance(resources, dict):
+        return
+    for resource in resources.values():
+        if not isinstance(resource, dict) or resource.get("Type") != "AWS::Serverless::Function":
+            continue
+        props = resource.get("Properties")
+        if not isinstance(props, dict):
+            continue
+        handler, code, events = props.get("Handler"), props.get("CodeUri", "."), props.get("Events")
+        if not isinstance(handler, str) or "." not in handler or not isinstance(code, str) or not isinstance(events, dict):
+            continue
+        module, name = handler.rsplit(".", 1)
+        file = posixpath.normpath(posixpath.join(posixpath.dirname(path), code, module.replace(".", "/") + ".py"))
+        for event in events.values():
+            if not isinstance(event, dict) or event.get("Type") not in ("Api", "HttpApi"):
+                continue
+            values = event.get("Properties")
+            if isinstance(values, dict):
+                verb, route = values.get("Method"), values.get("Path")
+                if isinstance(verb, str) and isinstance(route, str) and route.startswith("/"):
+                    yield [verb.upper() + " " + route, file, name]

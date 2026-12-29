@@ -91,6 +91,7 @@ export default function App() {
   const [docs, setDocs] = useState<any[]>([]);
   const [localRepoName, setLocalRepoName] = useState('local/sample-service');
   const [localRepoPath, setLocalRepoPath] = useState('');
+  const [scanProgress, setScanProgress] = useState(0);
   const [scanning, setScanning] = useState(false);
 
   const [jobs, setJobs] = useState<any[]>([]);
@@ -264,21 +265,29 @@ export default function App() {
   async function handleScanLocal(e: React.FormEvent) {
     e.preventDefault();
     if (!activeProjectId || !localRepoPath.trim()) return;
+    setScanProgress(0);
     setScanning(true);
     setNotice(null);
     try {
-      const res = await apiFetch<any>(
+      let res = await apiFetch<any>(
         `/api/v1/projects/${activeProjectId}/repositories/scan-local`,
         {
           method: 'POST',
-          body: JSON.stringify({ full_name: localRepoName, local_path: localRepoPath }),
+          body: JSON.stringify({ full_name: localRepoName, local_path: localRepoPath, background: true }),
         }
       );
+      while (res.status === 'QUEUED' || res.status === 'RUNNING') {
+        setScanProgress(res.progress ?? 0);
+        await new Promise(resolve => setTimeout(resolve, 1200));
+        res = await apiFetch<any>(`/api/v1/projects/${activeProjectId}/jobs/${res.job_id}`);
+      }
+      if (res.status !== 'COMPLETED') throw new Error('Scan failed. Check Jobs & Snapshots.');
+      await loadProjectTabData('sources', activeProjectId);
       setNotice({
         type: 'ok',
-        text: `Indexed ${res.summary.files_scanned} files → ${res.summary.new_entities} entities, ${res.summary.new_relationships} edges (snapshot ${res.snapshot_id.slice(0, 10)})`,
+        text: res.summary.unchanged ? 'No changes detected.' :
+          `Indexed ${res.summary.files_scanned} files · ${res.summary.files_reused} reused · ${res.summary.snapshot_entities} entities in snapshot`,
       });
-      loadProjectTabData('sources', activeProjectId);
     } catch (err: any) {
       setNotice({ type: 'err', text: err.message });
     } finally {
@@ -837,7 +846,7 @@ export default function App() {
             <div>
               <h1 className="page-title">Sources, Local Repos & Documents</h1>
               <p className="muted" style={{ marginTop: 0, marginBottom: 18 }}>
-                Scan any local folder on your machine or upload MD/TXT/JSON/PDF documents directly into the active project graph.
+                Enter a directory on the API host (in Docker, use /sources/repo-name) or upload MD/TXT/JSON/PDF documents directly into the active project graph.
               </p>
 
               <div className="grid-2" style={{ marginBottom: 18 }}>
@@ -858,7 +867,7 @@ export default function App() {
                     />
                   </div>
                   <button className="btn btn-primary" type="submit" disabled={scanning}>
-                    <GitBranch size={15} /> {scanning ? 'Scanning…' : 'Scan & Publish Snapshot'}
+                    <GitBranch size={15} /> {scanning ? `Scanning… ${scanProgress}%` : 'Scan & Publish Snapshot'}
                   </button>
                 </form>
 

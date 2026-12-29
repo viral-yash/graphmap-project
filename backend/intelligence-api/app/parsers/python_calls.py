@@ -253,12 +253,12 @@ class PythonCalls:
                         if cls:
                             target = cls + "." + func.attr
                 reference(symbol_id, "CALLS", target, call)
-        self.files.append((file_id, json.dumps([module, definitions, refs, bases, factories])))
+        self.files.append((file_id, base["source_version"], json.dumps([module, definitions, refs, bases, factories])))
 
-    def resolve(self, db, scope, version, now):
+    def resolve(self, db, scope, now):
         tenant, project, snapshot = scope
-        db.executemany("INSERT OR REPLACE INTO python_facts VALUES (?,?,?,?,?)",
-                       [(tenant, project, fid, version, data) for fid, data in self.files])
+        db.executemany("INSERT OR IGNORE INTO python_facts VALUES (?,?,?,?,?)",
+                       [(tenant, project, fid, version, data) for fid, version, data in self.files])
         modules = defaultdict(list)
         pending = []
         for row in db.execute("""

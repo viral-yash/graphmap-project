@@ -838,3 +838,138 @@ def test_incremental_edits_match_forced_rebuild(tmp_path):
                                json={**request, "force": True}).json()
             assert full["summary"]["files_reused"] == 0
             assert contents(partial["snapshot_id"]) == contents(full["snapshot_id"])
+
+
+def _named_links(client, base, headers):
+    graph = client.get(base + "/graph", headers=headers).json()
+    names = {n["entity_id"]: n["display_name"] for n in graph["nodes"]}
+    return {(names[e["source_entity_id"]], names[e["target_entity_id"]], e["relationship_type"])
+            for e in graph["edges"]}
+
+
+def test_react_to_spring_and_java_dispatch(tmp_path):
+    api, web = tmp_path / "java", tmp_path / "ui"
+    api.mkdir()
+    web.mkdir()
+    (api / "Service.java").write_text("""
+        package business;
+        public class Service {
+            public void save(String id) { persist(id); }
+            public void persist(String id) {}
+            public void persist() {}
+        }
+    """)
+    (api / "Controller.java").write_text("""
+        package example;
+        import business.Service;
+        @RequestMapping("/v1")
+        class Controller {
+            private Service service;
+            @PostMapping("/tickets/{id}")
+            void create(String id) { this.service.save(id); }
+        }
+    """)
+    (web / "client.ts").write_text("""
+        interface Api { send(id: string): void }
+        export class Client implements Api {
+            send(id: string) { return fetch(`/v1/tickets/${id}`, {method:'POST'}); }
+        }
+        const client: Api = new Client();
+        export function submit(){ client.send("abc"); }
+    """)
+    (web / "App.tsx").write_text("""
+        import {submit} from './client';
+        export function Page() { useEffect(() => submit(), []); return null; }
+        export function Button() { return <button onClick={submit}/>; }
+    """)
+    with TestClient(app) as client:
+        base, headers, scan = _scan_project(client, "Browser to Spring")
+        scan(web)
+        scan(api)
+        edges = _named_links(client, base, headers)
+        assert ("Page", "submit", "CALLS") in edges
+        assert ("Button", "submit", "CALLS") in edges
+        assert ("submit", "Client.send", "CALLS") in edges
+        assert ("Client.send", "Controller.create", "HTTP_CALLS") in edges
+        assert ("Controller.create", "Service.save", "CALLS") in edges
+        assert ("Service.save", "Service.persist", "CALLS") in edges
+
+
+def test_gateway_and_router_prefix(tmp_path):
+    import json
+    web, api = tmp_path / "web", tmp_path / "backend"
+    web.mkdir()
+    api.mkdir()
+    (web / "client.js").write_text("""
+        export function ping() { return fetch('/v2/ping'); }
+        export function detail(id) { return fetch(`/items/${id}`); }
+        export function wrong() { return fetch('/ping'); }
+    """)
+    (api / "routes.py").write_text(
+        "router = APIRouter(prefix='/v2')\n@router.get('/ping')\ndef status(): pass\ndef handler(event, ctx): pass\n")
+    template = api / "template.json"
+    template.write_text(json.dumps({"Resources": {"Item": {"Type": "AWS::Serverless::Function",
+        "Properties": {"Handler": "routes.handler", "Events": {"Get": {"Type": "HttpApi",
+            "Properties": {"Method": "GET", "Path": "/items/{item_id}"}}}}}}}))
+    with TestClient(app) as client:
+        base, headers, scan = _scan_project(client, "Gateway")
+        scan(api)
+        scan(web)
+
+        def links():
+            return {(src, dst) for src, dst, kind in _named_links(client, base, headers) if kind == "HTTP_CALLS"}
+
+        assert links() == {("ping", "status"), ("detail", "handler")}
+        template.unlink()
+        scan(api)
+        assert links() == {("ping", "status")}
+
+
+def test_background_scan_job_and_storage_reuse(tmp_path, monkeypatch):
+    from app.db.database import connect_db
+    monkeypatch.setenv("ECIP_SCAN_ROOT", str(tmp_path))
+    (tmp_path / "client.py").write_text("def start(): end()\ndef end(): pass\n")
+    with TestClient(app) as client:
+        base, headers, _ = _scan_project(client, "Background")
+        url = base + "/repositories/scan-local"
+        req = dict(full_name="local/bg", background=True, force=True, local_path=str(tmp_path))
+        assert client.post(url, headers=headers, json={**req, "local_path": str(tmp_path.parent)}).status_code == 403
+        counts = []
+        for _ in range(2):
+            response = client.post(url, headers=headers, json=req)
+            assert response.status_code == 202 and response.json()["status"] == "QUEUED"
+            path = base + "/jobs/" + response.json()["job_id"]
+            assert client.get(path).status_code == 401
+            job = client.get(path, headers=headers).json()
+            assert job["status"] == "COMPLETED" and job["summary"]["snapshot_id"]
+            with connect_db() as db:
+                counts.append(tuple(db.execute(f"SELECT COUNT(*) FROM {table} WHERE project_id=?",
+                                               (base.split("/")[-1],)).fetchone()[0]
+                                    for table in ("source_evidence", "python_facts")))
+        assert counts[0] == counts[1] and all(counts[0])
+        (tmp_path / "client.py").write_text("def updated(): pass\n")
+        scan_result = client.post(url, headers=headers, json={**req, "background": False}).json()
+        assert scan_result["status"] == "COMPLETED"
+        with connect_db() as db:
+            assert db.execute("SELECT COUNT(*) FROM python_facts WHERE project_id=?",
+                              (base.split("/")[-1],)).fetchone()[0] == 2
+
+
+def test_failed_scan_releases_project_without_replacing_active(tmp_path, monkeypatch):
+    from app.services import scan_cache
+    from app.db.database import connect_db
+    (tmp_path / "thing.py").write_text("def hello(): pass\n")
+    with TestClient(app, raise_server_exceptions=False) as client:
+        base, headers, scan = _scan_project(client, "Recoverable scan")
+        active = scan(tmp_path)
+        url = base + "/repositories/scan-local"
+        request = dict(full_name="local/" + tmp_path.name, local_path=str(tmp_path), background=True)
+        with monkeypatch.context() as change:
+            def unavailable(*args):
+                raise OSError("sample failure")
+            change.setattr(scan_cache, "inventory", unavailable)
+            job = client.post(url, headers=headers, json=request).json()["job_id"]
+        assert client.get(base + "/jobs/" + job, headers=headers).json()["status"] == "FAILED"
+        assert scan(tmp_path) == active
+        with connect_db() as db:
+            assert db.execute("SELECT status FROM graph_snapshots WHERE id=?", (active,)).fetchone()[0] == "PUBLISHED"

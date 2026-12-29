@@ -22,7 +22,8 @@ from app.api.v1.router import router as api_v1_router
 from app.core.config import API_VERSION, AUTO_SEED_DEMO, GRAPH_STORE_BACKEND, OBJECT_STORE_BACKEND, VECTOR_STORE_BACKEND
 from app.core.exceptions import register_middleware_and_handlers
 from app.core.logging_config import configure_logging
-from app.db.database import init_db
+from app.db.database import connect_db, init_db
+from libs.contracts.models import utc_now_iso
 from app.mcp.server import mcp_router
 from app.services.seed import seed_demo_data
 
@@ -32,6 +33,13 @@ configure_logging()
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    # The local worker is in-process. Interrupted jobs cannot resume on restart.
+    with connect_db() as db:
+        db.execute("""UPDATE ingestion_jobs SET status='FAILED',error_code='SCAN_INTERRUPTED',completed_at=?
+                      WHERE job_type='local_repo_scan' AND status IN ('QUEUED','RUNNING')""", (utc_now_iso(),))
+        db.execute("""UPDATE graph_snapshots SET status='FAILED' WHERE status='BUILDING'
+                      AND json_valid(source_manifest_json)
+                      AND json_extract(source_manifest_json,'$.local_repo') IS NOT NULL""")
     if AUTO_SEED_DEMO:
         seed_demo_data()
     yield

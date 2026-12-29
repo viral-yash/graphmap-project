@@ -4,14 +4,17 @@ change-impact analysis, evidence, ingestion jobs, audit, and MCP token managemen
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import threading
 import uuid
 from itertools import chain
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile, status
 from pydantic import BaseModel, Field
 
 from app.api.deps import get_current_access_context, require_project_access
@@ -23,9 +26,10 @@ from app.core.security import (
     verify_password,
 )
 from app.db.database import connect_db
-from app.parsers.frontend_links import frontend_links, frontend_http
+from app.parsers.frontend_links import frontend_links, frontend_http, gateway_routes
 from app.services import maintenance, scan_cache
 from app.parsers.python_calls import PythonCalls
+from app.parsers.java_calls import java_links
 from app.parsers.code_parser import (
     parse_document_content,
     parse_generic_code_or_text,
@@ -88,6 +92,7 @@ class ScanLocalRepoRequest(BaseModel):
     full_name: str
     local_path: str
     force: bool = False
+    background: bool = False
     default_branch: str = "main"
 
 
@@ -383,10 +388,16 @@ def list_repositories(project_id: str, ctx: AccessContext = Depends(get_current_
     return {"items": [dict(r) for r in rows]}
 
 
+# One writer per project in the single-process local SQLite server.
+_scan_lock = threading.Lock()
+_scanning = set()
+
+
 @router.post("/projects/{project_id}/repositories/scan-local", status_code=202)
 def scan_local_repository(
     project_id: str,
     req: ScanLocalRepoRequest,
+    tasks: BackgroundTasks,
     ctx: AccessContext = Depends(get_current_access_context),
 ):
     """Local-only ingestion: scan a local repository folder and publish a new graph snapshot!"""
@@ -395,6 +406,50 @@ def scan_local_repository(
     if not target.exists() or not target.is_dir():
         raise HTTPException(status_code=400, detail={"code": "INVALID_PATH", "message": f"Directory not found: {req.local_path}"})
 
+    root = os.getenv("ECIP_SCAN_ROOT")
+    if root and not target.is_relative_to(Path(root).resolve()):
+        raise HTTPException(403, "Directory outside configured scan root")
+    scope = (ctx.tenant_id, project_id)
+    job_id = f"job_{uuid.uuid4().hex[:12]}"
+    with _scan_lock:
+        if scope in _scanning or len(_scanning) >= 4:
+            raise HTTPException(409, detail={"message": "Scan in progress. Retry after it completes."})
+        _scanning.add(scope)
+    try:
+        now = utc_now_iso()
+        with connect_db() as db:
+            db.execute("""INSERT INTO ingestion_jobs
+                (id,tenant_id,project_id,job_type,idempotency_key,status,progress,started_at,created_at)
+                VALUES (?,?,?,'local_repo_scan',?,'QUEUED',0,?,?)""", (job_id, *scope, job_id, now, now))
+    except Exception:
+        with _scan_lock:
+            _scanning.discard(scope)
+        raise
+
+    def run():
+        snap_id = f"snap_{uuid.uuid4().hex[:12]}"
+        try:
+            with connect_db() as db:
+                db.execute("UPDATE ingestion_jobs SET status='RUNNING', progress=5 WHERE id=?", (job_id,))
+            return _index_local(project_id, req, ctx, target, job_id, snap_id)
+        except Exception:
+            with connect_db() as db:
+                db.execute("""UPDATE ingestion_jobs SET status='FAILED',error_code='SCAN_FAILED',
+                              completed_at=? WHERE id=? AND status!='COMPLETED'""", (utc_now_iso(), job_id))
+                db.execute("UPDATE graph_snapshots SET status='FAILED' WHERE id=? AND status='BUILDING'",
+                           (snap_id,))
+            raise
+        finally:
+            with _scan_lock:
+                _scanning.discard(scope)
+
+    if req.background:
+        tasks.add_task(run)
+        return {"job_id": job_id, "status": "QUEUED"}
+    return run()
+
+
+def _index_local(project_id, req, ctx, target, job_id, snap_id):
     started = perf_counter()
     warnings = []
     sources, unsupported_files = scan_cache.inventory(target, warnings)
@@ -402,8 +457,6 @@ def scan_local_repository(
     loaded = perf_counter()
     now = utc_now_iso()
     repo_id = f"repo_{uuid.uuid4().hex[:10]}"
-    job_id = f"job_{uuid.uuid4().hex[:12]}"
-    snap_id = f"snap_{uuid.uuid4().hex[:12]}"
     commit_sha = uuid.uuid4().hex[:16]
     prev_snap_id = get_active_snapshot_id(ctx.tenant_id, project_id)
 
@@ -425,11 +478,10 @@ def scan_local_repository(
                        "new_entities": 0, "new_relationships": 0, "new_chunks": 0,
                        "unchanged": True, "warnings": [],
                        "timing_ms": {"total": round((perf_counter() - started) * 1000, 2)}}
-            conn.execute("""INSERT INTO ingestion_jobs
-                (id,tenant_id,project_id,source_resource_id,job_type,idempotency_key,status,
-                 progress,started_at,created_at,completed_at,summary_json)
-                VALUES (?,?,?,?,'local_repo_scan',?,'COMPLETED',100,?,?,?,?)""",
-                (job_id, ctx.tenant_id, project_id, repo_id, job_id, now, now, now, json.dumps(summary)))
+            summary["snapshot_id"] = prev_snap_id
+            conn.execute("""UPDATE ingestion_jobs SET source_resource_id=?,status='COMPLETED',
+                            progress=100,completed_at=?,summary_json=? WHERE id=?""",
+                         (repo_id, now, json.dumps(summary), job_id))
             conn.commit()
             record_audit(ctx.tenant_id, ctx.principal_id, "repo.scanned_local", "repository", repo_id, summary)
             return {"job_id": job_id, "snapshot_id": prev_snap_id, "status": "COMPLETED", "summary": summary}
@@ -447,12 +499,8 @@ def scan_local_repository(
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (snap_id, ctx.tenant_id, project_id, next_ver, SnapshotStatus.BUILDING.value, json.dumps({"local_repo": req.full_name}), ONTOLOGY_VERSION, PARSER_BUNDLE_VERSION, now),
         )
-        conn.execute(
-            """INSERT INTO ingestion_jobs
-               (id, tenant_id, project_id, source_resource_id, job_type, idempotency_key, status, progress, started_at, created_at)
-               VALUES (?, ?, ?, ?, 'local_repo_scan', ?, 'RUNNING', 15, ?, ?)""",
-            (job_id, ctx.tenant_id, project_id, repo_id, f"local:{project_id}:{req.full_name}:{commit_sha}", now, now),
-        )
+        conn.execute("UPDATE ingestion_jobs SET source_resource_id=?, progress=15 WHERE id=?",
+                     (repo_id, job_id))
 
     # Replace this source and rebuild project-wide links in the new snapshot only.
     if prev_snap_id:
@@ -539,27 +587,39 @@ def scan_local_repository(
     calls = PythonCalls(package)
     files = {}
     frontend_sources = {}
+    java_sources = {}
     symbols = {}
     entities = {}
     searchable_files = len(reuse)
-    for rel, (lang, content, digest) in sources.items():
+    for index, (rel, (lang, content, digest)) in enumerate(sources.items()):
+        if req.background and index and index % 250 == 0:
+            with connect_db() as progress_db:
+                progress_db.execute("UPDATE ingestion_jobs SET progress=? WHERE id=?",
+                                    (15 + index * 55 // len(sources), job_id))
         if rel in reuse:
             continue
+        # Repeated snapshots share immutable evidence and facts within the same repository.
+        fingerprint = json.dumps([PARSER_BUNDLE_VERSION, package, digest])
+        version = hashlib.sha256(fingerprint.encode()).hexdigest()[:32]
         if lang == "python":
             res = parse_python_file(
                 calls=calls,
                 tenant_id=ctx.tenant_id, project_id=project_id, graph_version_id=snap_id,
-                repo_id=repo_id, repo_name=req.full_name, rel_path=rel, content=content, commit_sha=commit_sha,
+                repo_id=repo_id, repo_name=req.full_name, rel_path=rel, content=content, commit_sha=version,
             )
         else:
             res = parse_generic_code_or_text(
                 tenant_id=ctx.tenant_id, project_id=project_id, graph_version_id=snap_id,
-                repo_id=repo_id, repo_name=req.full_name, rel_path=rel, content=content, language=lang, commit_sha=commit_sha,
+                repo_id=repo_id, repo_name=req.full_name, rel_path=rel, content=content, language=lang, commit_sha=version,
             )
 
         if not res.get("warning"):
             res["entities"][0]["attributes"].update(scan_hash=digest, package_root=package)
         files[rel] = (res["entities"][0], res["evidence"][0]["evidence_id"])
+        if lang == "json" and '"AWS::Serverless::Function"' in content:
+            res["entities"][0]["attributes"]["gateway_routes"] = list(gateway_routes(rel, content))
+        if lang == "java":
+            java_sources[rel] = content
         if lang in ("typescript", "javascript"):
             frontend_sources[rel] = content
             for symbol in res["entities"][1:]:
@@ -587,6 +647,8 @@ def scan_local_repository(
             ))
 
 
+    for edge in java_links(java_sources, files, entities, warnings):
+        add_edge(edge)
     for edge in frontend_links(frontend_sources, files, symbols, warnings):
         add_edge(edge)
     entities.update((symbol["entity_id"], symbol) for symbol in symbols.values())
@@ -599,6 +661,9 @@ def scan_local_repository(
             ent.get("source_version"), ent.get("freshness_state", "current"), ent.get("parser_version"),
             json.dumps(ent.get("attributes", {})), ent["created_at"],
         ))
+    if req.background:
+        with connect_db() as progress_db:
+            progress_db.execute("UPDATE ingestion_jobs SET progress=75 WHERE id=?", (job_id,))
     parsed = perf_counter()
     new_entities = len(batch_entities)
     new_chunks = len(batch_chunks)
@@ -628,7 +693,7 @@ def scan_local_repository(
         conn.executemany(insert_edges, batch_edges)
         batch_edges.clear()
         linking = perf_counter()
-        for edge in chain(calls.resolve(conn, scope, commit_sha, now), frontend_http(conn, scope)):
+        for edge in chain(calls.resolve(conn, scope, now), frontend_http(conn, scope)):
             add_edge(edge)
             if edge["source_resource_id"] == repo_id:
                 new_edges += 1
@@ -646,7 +711,7 @@ def scan_local_repository(
             )
         if batch_evidence:
             conn.executemany(
-                """INSERT OR REPLACE INTO source_evidence (
+                """INSERT OR IGNORE INTO source_evidence (
                        evidence_id, tenant_id, project_id, source_type, source_resource_id, external_source_id,
                        source_version, locator_json, excerpt, content_hash, extractor, extractor_version, observed_at, status
                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'current')""",
@@ -688,6 +753,7 @@ def scan_local_repository(
         )
         finished = perf_counter()
         summary = {
+            "snapshot_id": snap_id,
             "snapshot_entities": total_entities,
             "snapshot_relationships": total_edges,
             "files_reused": len(reuse),
@@ -937,6 +1003,19 @@ def get_evidence(project_id: str, evidence_id: str, ctx: AccessContext = Depends
 
 
 # ---------- Jobs, Snapshots, Audit & MCP Tokens ----------
+
+@router.get("/projects/{project_id}/jobs/{job_id}")
+def get_job(project_id: str, job_id: str, ctx: AccessContext = Depends(get_current_access_context)):
+    require_project_access(ctx, project_id)
+    with connect_db() as db:
+        row = db.execute("""SELECT status,progress,error_code,summary_json FROM ingestion_jobs
+                            WHERE tenant_id=? AND project_id=? AND id=?""",
+                         (ctx.tenant_id, project_id, job_id)).fetchone()
+    if not row:
+        raise HTTPException(404, "Job not found")
+    return {"job_id": job_id, "status": row["status"], "progress": row["progress"],
+            "error_code": row["error_code"], "summary": json.loads(row["summary_json"])}
+
 
 @router.get("/projects/{project_id}/jobs")
 def list_jobs(project_id: str, ctx: AccessContext = Depends(get_current_access_context)):
